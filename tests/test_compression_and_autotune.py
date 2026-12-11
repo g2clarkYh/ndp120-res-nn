@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+from unittest import mock
+
 import numpy as np
 import torch
 
@@ -29,10 +31,15 @@ from res_nn.int_infer import PureIntResNNEmulator, extract_exported_weights
 from res_nn.losses import IntelligibilityLoss
 from res_nn.model import ResNNDualPathGru, _gru_scan_fp32
 from res_nn.preprocess import (
+    SHARD_INDEX_FILENAME,
+    ChunkedMmapBatchLoader,
     InMemoryShardDataset,
+    MmapShardDataset,
     ShardDataset,
+    ShardRingBatchLoader,
     estimate_shard_dataset_sizes,
     stage_manifest_audio_to_local,
+    sync_shards_to_local_ssd,
 )
 from res_nn.quant import Q15_UNIT
 from res_nn.shard_codec import (
@@ -41,7 +48,7 @@ from res_nn.shard_codec import (
     load_compressed_shard,
     save_compressed_shard,
 )
-from res_nn.train import run_training
+from res_nn.train import _augment_batch_gpu, run_training
 
 
 class TestCompressionAndAutotune(unittest.TestCase):
@@ -185,7 +192,7 @@ class TestCompressionAndAutotune(unittest.TestCase):
                 fp32_epochs=1, qat_epochs=1, batch_size=0, num_workers=-1, cache_mode="auto", ema_decay=0.99, aug_prob=0.5
             )
             res = run_training(tr_dir, va_dir, out_dir, train_cfg=tcfg, resume=False)
-            self.assertEqual(res["storage_mode"], "ram_preload")
+            self.assertIn(res["storage_mode"], ("ram_preload", "vram_preload"))
             self.assertGreaterEqual(res["batch_size"], 1)
             self.assertTrue(Path(res["header_path"]).exists())
             self.assertIn("sp_ret", res["history"][-1]["val"])
@@ -249,6 +256,237 @@ class TestCompressionAndAutotune(unittest.TestCase):
         g_int_q15, _ = emu.process_sequence(erb_q8, lf_q8)
         max_diff = int(np.max(np.abs(g_pt_q15 - g_int_q15.astype(np.int32))))
         self.assertLessEqual(max_diff, 2, f"TorchScript QAT vs PureInt max diff={max_diff} LSB")
+
+    def test_freeze_scales_preserves_w_q_and_train_eval_vf_gru(self) -> None:
+        torch.manual_seed(11)
+        model = ResNNDualPathGru(ModelConfig())
+        # Verify _VF.gru forward+backward in train mode and forward in eval mode
+        erb = torch.randn(2, 12, 32, 4)
+        lf = torch.randn(2, 12, 48, 3)
+        model.train(True)
+        model.set_qat(False)
+        out_tr, _ = model(erb, lf)
+        out_tr.g_final.sum().backward()
+        self.assertIsNotNone(model.fb_gru.hh.weight.grad)
+        self.assertGreater(float(model.fb_gru.hh.weight.grad.abs().sum().item()), 0.0)
+
+        model.eval()
+        with torch.no_grad():
+            out_ev, _ = model(erb, lf)
+        self.assertTrue(torch.all(torch.isfinite(out_ev.g_final)))
+
+        # Verify freeze_scales=True NEVER overwrites custom w_q buffers (including on export)
+        custom_wq = 5
+        model.fb_gru.hh.w_q.fill_(custom_wq)
+        model.set_qat(True, freeze_scales=True)
+        self.assertEqual(int(model.fb_gru.hh.w_q.item()), custom_wq)
+        exported = extract_exported_weights(model)
+        self.assertEqual(exported.fb_gru_hh.w_q, custom_wq)
+
+    def test_shard_index_cold_warm_invalidation_and_nvme_sync(self) -> None:
+        rng = np.random.default_rng(303)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "drive_train"
+            nvme_dir = root / "nvme_train"
+            src_dir.mkdir()
+
+            def _write_shd(path: Path, n_clips: int, n_frames: int = 16) -> None:
+                erb = rng.integers(-512, 512, size=(n_clips, n_frames, 32, 4), dtype=np.int16)
+                lf = rng.integers(-512, 512, size=(n_clips, n_frames, 48, 3), dtype=np.int16)
+                e_mag = rng.uniform(0.01, 0.3, size=(n_clips, n_frames, 257)).astype(np.float32)
+                vad = (rng.random(size=(n_clips, n_frames)) > 0.5).astype(np.uint8)
+                s_mag = (e_mag * (0.8 * vad[:, :, None] + 0.05)).astype(np.float32)
+                scen = np.zeros((n_clips,), dtype=np.uint8)
+                save_compressed_shard(path, erb, lf, e_mag, s_mag, vad, scen, level=1)
+
+            # 18 shards (> COLD_EXACT_SCAN_LIMIT=16) with smaller tail shard: 17*4 + 3 = 71 clips
+            for idx in range(17):
+                _write_shd(src_dir / f"shard_{idx:05d}.shd.zst", n_clips=4)
+            _write_shd(src_dir / "shard_00017.shd.zst", n_clips=3)
+
+            # Cold estimate samples first & last shard only
+            cold = estimate_shard_dataset_sizes(src_dir)
+            self.assertEqual(cold["exact"], 0)
+            self.assertEqual(cold["num_clips"], 71)
+
+            # Sync to local NVMe builds shard_index.json on both local and source
+            sync_shards_to_local_ssd(src_dir, nvme_dir)
+            self.assertTrue((nvme_dir / SHARD_INDEX_FILENAME).is_file())
+            self.assertTrue((src_dir / SHARD_INDEX_FILENAME).is_file())
+
+            # Warm estimate MUST perform ZERO read_shard_header calls
+            with mock.patch("res_nn.preprocess.read_shard_header", side_effect=AssertionError("Should not open shards")):
+                warm = estimate_shard_dataset_sizes(src_dir)
+                ds_ram = InMemoryShardDataset(nvme_dir, decode_threads=2)
+                ds_disk = ShardDataset(nvme_dir)
+            self.assertEqual(warm["exact"], 1)
+            self.assertEqual(warm["num_clips"], 71)
+            self.assertEqual(len(ds_ram), 71)
+            self.assertEqual(len(ds_disk), 71)
+            for check_idx in (0, 67, 68, 70):
+                self.assertTrue(torch.equal(ds_ram[check_idx]["erb_q8"], ds_disk[check_idx]["erb_q8"]))
+
+            # Adding a new shard invalidates index and refreshes cleanly
+            _write_shd(nvme_dir / "shard_00018.shd.zst", n_clips=2)
+            ds_updated = ShardDataset(nvme_dir)
+            self.assertEqual(len(ds_updated), 73)
+
+    def test_full_resume_restores_optimizer_ema_and_frozen_qat(self) -> None:
+        rng = np.random.default_rng(404)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tr_dir = root / "train"
+            va_dir = root / "val"
+            out_dir = root / "out"
+            tr_dir.mkdir()
+            va_dir.mkdir()
+
+            def _write_shd(path: Path, n_clips: int) -> None:
+                erb = rng.integers(-512, 512, size=(n_clips, 16, 32, 4), dtype=np.int16)
+                lf = rng.integers(-512, 512, size=(n_clips, 16, 48, 3), dtype=np.int16)
+                e_mag = rng.uniform(0.01, 0.3, size=(n_clips, 16, 257)).astype(np.float32)
+                vad = (rng.random(size=(n_clips, 16)) > 0.5).astype(np.uint8)
+                s_mag = (e_mag * (0.8 * vad[:, :, None] + 0.05)).astype(np.float32)
+                scen = np.zeros((n_clips,), dtype=np.uint8)
+                save_compressed_shard(path, erb, lf, e_mag, s_mag, vad, scen, level=1)
+
+            _write_shd(tr_dir / "shard_00000.shd.zst", n_clips=8)
+            _write_shd(va_dir / "shard_00000.shd.zst", n_clips=4)
+
+            tcfg1 = TrainConfig(fp32_epochs=1, qat_epochs=2, batch_size=4, num_workers=0, ema_decay=0.99)
+            res1 = run_training(tr_dir, va_dir, out_dir, train_cfg=tcfg1, resume=False)
+            self.assertEqual(len(res1["history"]), 3)
+
+            last_ckpt = torch.load(out_dir / "checkpoints" / "last_ckpt.pt", map_location="cpu", weights_only=False)
+            self.assertIsNotNone(last_ckpt.get("ema_state_dict"))
+            self.assertGreater(int(last_ckpt.get("ema_num_updates", 0)), 0)
+            self.assertIsNotNone(last_ckpt.get("optimizer_state_dict"))
+            best_ckpt = torch.load(out_dir / "checkpoints" / "best_int8_qat.pt", map_location="cpu", weights_only=False)
+            self.assertNotIn("optimizer_state_dict", best_ckpt)
+
+            # Resume for 1 additional frozen-scale QAT epoch
+            tcfg2 = TrainConfig(fp32_epochs=1, qat_epochs=3, batch_size=4, num_workers=0, ema_decay=0.99)
+            res2 = run_training(tr_dir, va_dir, out_dir, train_cfg=tcfg2, resume=True)
+            self.assertEqual(len(res2["history"]), 4)
+            self.assertEqual(res2["history"][-1]["phase"], "qat")
+            self.assertEqual(res2["history"][-1]["epoch"], 3)
+
+    def test_low_ram_selects_nvme_mmap_and_matches_in_memory(self) -> None:
+        # Simulate <50 GB Colab T4/L4 instances with varying local NVMe free space
+        t4_nvme = HardwareProfile(
+            cpu_logical=2, cpu_physical=1, ram_total_bytes=13 * (1024 ** 3),
+            ram_avail_bytes=12 * (1024 ** 3), local_disk_free_bytes=100 * (1024 ** 3),
+            device_type="cuda", gpu_name="T4", cc_major=7, cc_minor=5,
+            vram_total_bytes=15 * (1024 ** 3), amp_dtype="fp16", supports_tf32=False, supports_fused_adamw=True,
+        )
+        t4_tight = HardwareProfile(
+            cpu_logical=2, cpu_physical=1, ram_total_bytes=13 * (1024 ** 3),
+            ram_avail_bytes=12 * (1024 ** 3), local_disk_free_bytes=45 * (1024 ** 3),
+            device_type="cuda", gpu_name="T4", cc_major=7, cc_minor=5,
+            vram_total_bytes=15 * (1024 ** 3), amp_dtype="fp16", supports_tf32=False, supports_fused_adamw=True,
+        )
+        t4_tiny = HardwareProfile(
+            cpu_logical=2, cpu_physical=1, ram_total_bytes=13 * (1024 ** 3),
+            ram_avail_bytes=12 * (1024 ** 3), local_disk_free_bytes=20 * (1024 ** 3),
+            device_type="cuda", gpu_name="T4", cc_major=7, cc_minor=5,
+            vram_total_bytes=15 * (1024 ** 3), amp_dtype="fp16", supports_tf32=False, supports_fused_adamw=True,
+        )
+        comp_b = 34 * (1024 ** 3)
+        ram_b = 55 * (1024 ** 3)
+        self.assertEqual(select_storage_mode(comp_b, ram_b, t4_nvme, "auto", Path("/tmp/local")), "nvme_mmap")
+        self.assertEqual(select_storage_mode(comp_b, ram_b, t4_tight, "auto", Path("/tmp/local")), "local_ssd")
+        self.assertEqual(select_storage_mode(comp_b, ram_b, t4_tiny, "auto", Path("/tmp/local")), "stream")
+
+        rng = np.random.default_rng(505)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tr_dir = root / "train"
+            va_dir = root / "val"
+            cache_dir = root / "local_cache"
+            out_dir = root / "out"
+            tr_dir.mkdir()
+            va_dir.mkdir()
+
+            def _write_shd(path: Path, n_clips: int, tag_offset: int) -> None:
+                erb = rng.integers(-512, 512, size=(n_clips, 16, 32, 4), dtype=np.int16)
+                for i in range(n_clips):
+                    erb[i, 0, 0, 0] = np.int16(tag_offset + i)
+                lf = rng.integers(-512, 512, size=(n_clips, 16, 48, 3), dtype=np.int16)
+                e_mag = rng.uniform(0.01, 0.3, size=(n_clips, 16, 257)).astype(np.float32)
+                vad = (rng.random(size=(n_clips, 16)) > 0.5).astype(np.uint8)
+                s_mag = (e_mag * (0.8 * vad[:, :, None] + 0.05)).astype(np.float32)
+                scen = np.zeros((n_clips,), dtype=np.uint8)
+                save_compressed_shard(path, erb, lf, e_mag, s_mag, vad, scen, level=1)
+
+            _write_shd(tr_dir / "shard_00000.shd.zst", n_clips=8, tag_offset=0)
+            _write_shd(tr_dir / "shard_00001.shd.zst", n_clips=8, tag_offset=8)
+            _write_shd(tr_dir / "shard_00002.shd.zst", n_clips=4, tag_offset=16)
+            _write_shd(va_dir / "shard_00000.shd.zst", n_clips=4, tag_offset=100)
+
+            ds_ram = InMemoryShardDataset(tr_dir, decode_threads=2)
+            ds_mm = MmapShardDataset(tr_dir, cache_dir / "mmap_train", decode_threads=2)
+            self.assertEqual(len(ds_ram), len(ds_mm))
+            for idx in (0, 7, 8, 15, 16, 19):
+                for key in ("erb_q8", "lf_q8", "e_c", "s_c", "vad"):
+                    self.assertTrue(torch.equal(ds_ram[idx][key], ds_mm[idx][key]))
+
+            # Second open must reuse existing mmap files with ZERO shard decompressions
+            with mock.patch("res_nn.preprocess.load_compressed_shard", side_effect=AssertionError("Should reuse mmap")):
+                ds_mm2 = MmapShardDataset(tr_dir, cache_dir / "mmap_train", decode_threads=2)
+            self.assertEqual(len(ds_mm2), 20)
+
+            loader = ChunkedMmapBatchLoader(ds_mm2, batch_size=6, shuffle=True, seed=7, chunk_clips=4)
+            sizes, seen = [], []
+            for batch in loader:
+                sizes.append(int(batch["erb_q8"].shape[0]))
+                seen.extend(int(v) for v in batch["erb_q8"][:, 0, 0, 0].tolist())
+            self.assertEqual(sizes, [6, 6, 6, 2])
+            self.assertEqual(sorted(seen), list(range(20)))
+
+            # End-to-end training in nvme_mmap mode
+            tcfg = TrainConfig(fp32_epochs=1, qat_epochs=1, batch_size=4, cache_mode="nvme_mmap")
+            res = run_training(tr_dir, va_dir, out_dir, train_cfg=tcfg, resume=False, local_cache_dir=cache_dir)
+            self.assertEqual(res["storage_mode"], "nvme_mmap")
+
+    def test_shard_ring_batch_loader_decodes_each_shard_once(self) -> None:
+        rng = np.random.default_rng(606)
+        with tempfile.TemporaryDirectory() as td:
+            tr_dir = Path(td) / "train"
+            tr_dir.mkdir()
+            for s_idx in range(4):
+                erb = rng.integers(-512, 512, size=(6, 16, 32, 4), dtype=np.int16)
+                for i in range(6):
+                    erb[i, 0, 0, 0] = np.int16(s_idx * 6 + i)
+                lf = rng.integers(-512, 512, size=(6, 16, 48, 3), dtype=np.int16)
+                e_mag = rng.uniform(0.01, 0.3, size=(6, 16, 257)).astype(np.float32)
+                vad = (rng.random(size=(6, 16)) > 0.5).astype(np.uint8)
+                s_mag = (e_mag * (0.8 * vad[:, :, None] + 0.05)).astype(np.float32)
+                scen = np.zeros((6,), dtype=np.uint8)
+                save_compressed_shard(tr_dir / f"shard_{s_idx:05d}.shd.zst", erb, lf, e_mag, s_mag, vad, scen, level=1)
+
+            loader = ShardRingBatchLoader(tr_dir, batch_size=5, shuffle=True, seed=9, decode_threads=2, window_shards=2)
+            with mock.patch("res_nn.preprocess.load_compressed_shard", wraps=load_compressed_shard) as spy_load:
+                sizes, seen = [], []
+                for batch in loader:
+                    sizes.append(int(batch["erb_q8"].shape[0]))
+                    seen.extend(int(v) for v in batch["erb_q8"][:, 0, 0, 0].tolist())
+            self.assertEqual(spy_load.call_count, 4)
+            self.assertEqual(sizes, [5, 5, 5, 5, 4])
+            self.assertEqual(sorted(seen), list(range(24)))
+
+    def test_sync_free_gpu_augmentation_static_shapes(self) -> None:
+        torch.manual_seed(17)
+        erb = torch.randn(8, 20, 32, 4) * 512.0
+        lf = torch.randn(8, 20, 48, 3) * 512.0
+        e0, l0 = _augment_batch_gpu(erb, lf, 0.0)
+        self.assertTrue(torch.equal(e0, erb))
+        self.assertTrue(torch.equal(l0, lf))
+        e1, l1 = _augment_batch_gpu(erb, lf, 1.0)
+        self.assertEqual(e1.shape, erb.shape)
+        self.assertEqual(l1.shape, lf.shape)
+        self.assertGreaterEqual(float(e1[:, :, :, 0].min().item()), -4096.0)
+        self.assertLessEqual(float(e1[:, :, :, 0].max().item()), 4095.0)
 
 
 if __name__ == "__main__":

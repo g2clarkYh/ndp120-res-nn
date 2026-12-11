@@ -138,7 +138,8 @@ class TrainConfig:
     ema_decay: float = 0.999  # Exponential Moving Average decay (<=0 disables EMA)
     aug_prob: float = 0.50    # On-GPU feature jitter & spatial dropout probability during training
     num_workers: int = -1     # -1 = auto-select based on CPU cores & storage mode
-    cache_mode: str = "auto"  # "auto" | "ram_preload" | "local_ssd" | "stream"
+    cache_mode: str = "auto"  # "auto" | "vram_preload" | "ram_preload" | "nvme_mmap" | "local_ssd" | "stream"
+    use_cuda_graph: bool = True  # Capture static-shape Phase 2 QAT training step in CUDAGraph on CUDA
     seed: int = 20261211
 
     # Intelligibility-first hybrid loss weights

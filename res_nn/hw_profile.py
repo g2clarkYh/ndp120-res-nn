@@ -1,13 +1,14 @@
 """Automatic Colab/Local hardware profiler and maximum-capacity resource planner."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import ctypes
 from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
 import shutil
-from typing import Any, Dict, Optional
+from typing import Optional, Tuple
 
 import torch
 
@@ -15,6 +16,17 @@ try:
     import psutil as _psutil
 except Exception:
     _psutil = None
+
+# Storage & memory safety constants with engineering rationale
+LOCAL_SSD_SAFETY_FACTOR = 1.15         # 15% filesystem headroom when mirroring compressed shards to local NVMe
+NVME_MMAP_SAFETY_FACTOR = 1.10         # 10% filesystem headroom for flat uncompressed local NVMe mmap files
+VRAM_PRELOAD_HEADROOM_BYTES = 4 * (1024 ** 3)  # 4 GiB CUDA driver/allocator safety reserve
+VRAM_ACTIVATION_MULTIPLIER = 1.5       # safety factor on measured peak batch activation+gradient VRAM
+DEFAULT_MAX_AUTO_BATCH_SIZE = 512      # preserves >= ~250 updates/epoch on 150h corpus for GRU convergence
+HIGH_RAM_THRESHOLD_BYTES = 32 * (1024 ** 3)
+HIGH_RAM_KEEP_FREE_BYTES = 10 * (1024 ** 3)
+HIGH_RAM_BUDGET_FRAC = 0.75
+LOW_RAM_BUDGET_FRAC = 0.58
 
 
 @dataclass(frozen=True)
@@ -181,6 +193,30 @@ def recommend_preprocess_workers(hw: Optional[HardwareProfile] = None) -> int:
     return max(1, profile.cpu_logical)
 
 
+def is_slow_fuse_mount(path: Path) -> bool:
+    s = str(path).replace("\\", "/").lower()
+    return s.startswith("/content/drive") or "/mydrive/" in s or "/shareddrives/" in s
+
+
+def should_stage_to_local_ssd(
+    shard_dir: Path,
+    local_cache_dir: Optional[Path],
+    compressed_bytes: int,
+    hw: HardwareProfile,
+) -> bool:
+    """Return True when shards sit on Drive FUSE and fit comfortably on local NVMe SSD."""
+    if local_cache_dir is None or compressed_bytes <= 0:
+        return False
+    if not is_slow_fuse_mount(shard_dir):
+        return False
+    try:
+        if shard_dir.resolve() == local_cache_dir.resolve():
+            return False
+    except OSError:
+        pass
+    return int(compressed_bytes * LOCAL_SSD_SAFETY_FACTOR) <= hw.local_disk_free_bytes
+
+
 def select_storage_mode(
     compressed_bytes: int,
     estimated_ram_bytes: int,
@@ -188,29 +224,154 @@ def select_storage_mode(
     requested_mode: str = "auto",
     local_cache_dir: Optional[Path] = None,
 ) -> str:
-    """Choose optimal data loading tier: ``ram_preload`` > ``local_ssd`` > ``stream``."""
-    if requested_mode in ("ram_preload", "local_ssd", "stream"):
+    """Choose optimal data loading tier: ``vram_preload`` / ``ram_preload`` > ``nvme_mmap`` > ``local_ssd`` > ``stream``."""
+    if requested_mode in ("vram_preload", "ram_preload", "nvme_mmap", "local_ssd", "stream"):
         return requested_mode
-    if hw.ram_avail_bytes >= 32 * (1024 ** 3):
-        ram_budget = min(int(hw.ram_avail_bytes * 0.75), hw.ram_avail_bytes - 10 * (1024 ** 3))
+    if hw.ram_avail_bytes >= HIGH_RAM_THRESHOLD_BYTES:
+        ram_budget = min(int(hw.ram_avail_bytes * HIGH_RAM_BUDGET_FRAC), hw.ram_avail_bytes - HIGH_RAM_KEEP_FREE_BYTES)
     else:
-        ram_budget = int(hw.ram_avail_bytes * 0.58)
+        ram_budget = int(hw.ram_avail_bytes * LOW_RAM_BUDGET_FRAC)
     if estimated_ram_bytes > 0 and estimated_ram_bytes <= ram_budget:
         return "ram_preload"
-    if local_cache_dir is not None and compressed_bytes > 0 and int(compressed_bytes * 1.20) <= hw.local_disk_free_bytes:
+    if (
+        local_cache_dir is not None
+        and estimated_ram_bytes > 0
+        and int(estimated_ram_bytes * NVME_MMAP_SAFETY_FACTOR) <= hw.local_disk_free_bytes
+    ):
+        return "nvme_mmap"
+    if (
+        local_cache_dir is not None
+        and compressed_bytes > 0
+        and int(compressed_bytes * LOCAL_SSD_SAFETY_FACTOR) <= hw.local_disk_free_bytes
+    ):
         return "local_ssd"
     return "stream"
+
+
+def can_preload_to_vram(
+    dataset_ram_bytes: int,
+    peak_batch_vram_bytes: int,
+    requested_mode: str,
+) -> bool:
+    """Return True if compact dataset tensors fit in free GPU VRAM alongside peak training activations."""
+    if not torch.cuda.is_available() or dataset_ram_bytes <= 0:
+        return False
+    if requested_mode not in ("auto", "vram_preload"):
+        return False
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if requested_mode == "vram_preload":
+        return (dataset_ram_bytes + peak_batch_vram_bytes) < free_bytes
+    required = dataset_ram_bytes + int(peak_batch_vram_bytes * VRAM_ACTIVATION_MULTIPLIER) + VRAM_PRELOAD_HEADROOM_BYTES
+    return required <= free_bytes
 
 
 def recommend_dataloader_workers(hw: HardwareProfile, storage_mode: str, requested_workers: int = -1) -> int:
     if requested_workers >= 0:
         return int(requested_workers)
+    if storage_mode in ("ram_preload", "vram_preload", "nvme_mmap"):
+        return 0
     if os.name == "nt":
-        # Windows spawn overhead makes 0 workers faster for small/in-RAM datasets
-        return 0 if storage_mode == "ram_preload" else min(2, max(0, hw.cpu_logical // 2))
-    if storage_mode == "ram_preload":
-        return min(4, max(2, hw.cpu_logical // 2)) if hw.device_type == "cuda" else 0
-    return min(8, max(2, hw.cpu_logical))
+        return min(2, max(1, hw.cpu_logical // 2))
+    return min(6, max(2, hw.cpu_logical))
+
+
+def _run_probe_step(
+    model: torch.nn.Module,
+    criterion: torch.nn.Module,
+    batch_shape: Tuple[int, int],
+    device: torch.device,
+    amp_dtype_str: str,
+) -> int:
+    """Run one synthetic forward+backward step and return peak allocated CUDA bytes."""
+    cand, seq_len = batch_shape
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(device)
+    erb = torch.zeros((cand, seq_len, 32, 4), device=device, dtype=torch.float32)
+    lf = torch.zeros((cand, seq_len, 48, 3), device=device, dtype=torch.float32)
+    e_c = torch.full((cand, seq_len, 254), 0.25, device=device, dtype=torch.float32)
+    s_c = torch.full((cand, seq_len, 254), 0.15, device=device, dtype=torch.float32)
+    vad = torch.ones((cand, seq_len), device=device, dtype=torch.float32)
+
+    use_amp = device.type == "cuda" and amp_dtype_str in ("bf16", "fp16")
+    amp_dtype = torch.bfloat16 if amp_dtype_str == "bf16" else torch.float16
+    amp_ctx = torch.amp.autocast(device_type="cuda", dtype=amp_dtype) if use_amp else nullcontext()
+    with amp_ctx:
+        out, _ = model(erb, lf)
+        loss, _ = criterion(out, e_c, s_c, vad, compressed_inputs=True)
+    loss.backward()
+    peak = int(torch.cuda.max_memory_allocated(device))
+    model.zero_grad(set_to_none=True)
+    del erb, lf, e_c, s_c, vad, out, loss
+    torch.cuda.empty_cache()
+    return peak
+
+
+def probe_batch_and_vram(
+    model: torch.nn.Module,
+    criterion: torch.nn.Module,
+    seq_len: int,
+    num_train_clips: int,
+    hw: HardwareProfile,
+    min_bs: int = 16,
+    max_bs: int = DEFAULT_MAX_AUTO_BATCH_SIZE,
+    vram_target_frac: float = 0.78,
+) -> Tuple[int, int]:
+    """Validate BOTH Phase 1 (FP32+AMP cuDNN) & Phase 2 (QAT) and probe ``(best_bs, peak_vram_bytes)``."""
+    dataset_cap = max(min_bs, min(max_bs, max(1, num_train_clips // 4)))
+    if num_train_clips < min_bs:
+        return max(1, num_train_clips), 0
+
+    if hw.device_type != "cuda":
+        cpu_bs = 64 if hw.cpu_logical >= 8 else 32
+        return min(cpu_bs, dataset_cap), 0
+
+    device = torch.device("cuda")
+    was_training = model.training
+    was_qat = getattr(model, "qat_enabled", False)
+    model.train(True)
+
+    try:
+        free_vram, _ = torch.cuda.mem_get_info(device)
+    except Exception:
+        free_vram = hw.vram_total_bytes
+    budget = int(free_vram * vram_target_frac)
+
+    best_bs = min_bs
+    best_peak = 0
+    try:
+        # 1. Fail-fast smoke test of Phase 1 (FP32 + AMP cuDNN GRU forward+backward) before loading shards
+        if hasattr(model, "set_qat"):
+            model.set_qat(False, freeze_scales=True)
+        fp32_peak = _run_probe_step(model, criterion, (min_bs, seq_len), device, hw.amp_dtype)
+        best_peak = fp32_peak
+
+        # 2. Probe peak memory under Phase 2 (strict FP32 QAT) up to dataset_cap
+        if hasattr(model, "set_qat"):
+            model.set_qat(True, freeze_scales=True)
+        cand = min_bs
+        while cand <= dataset_cap:
+            try:
+                peak = _run_probe_step(model, criterion, (cand, seq_len), device, "none")
+                if peak <= budget:
+                    best_bs = cand
+                    best_peak = max(best_peak, peak)
+                    cand *= 2
+                else:
+                    break
+            except RuntimeError as exc:
+                if "out of memory" in str(exc).lower():
+                    model.zero_grad(set_to_none=True)
+                    torch.cuda.empty_cache()
+                    break
+                raise
+    finally:
+        if hasattr(model, "set_qat"):
+            model.set_qat(was_qat, freeze_scales=True)
+        model.train(was_training)
+        model.zero_grad(set_to_none=True)
+        torch.cuda.empty_cache()
+
+    return best_bs, best_peak
 
 
 def probe_max_batch_size(
@@ -220,63 +381,20 @@ def probe_max_batch_size(
     num_train_clips: int,
     hw: HardwareProfile,
     min_bs: int = 16,
-    max_bs: int = 512,
+    max_bs: int = DEFAULT_MAX_AUTO_BATCH_SIZE,
     vram_target_frac: float = 0.78,
 ) -> int:
-    """Auto-probe the largest safe batch size for the actual GPU/CPU (tested under peak QAT memory)."""
-    # Ensure at least ~4-8 optimizer steps per epoch on small datasets
-    dataset_cap = max(min_bs, min(max_bs, max(1, num_train_clips // 4)))
-    if num_train_clips < min_bs:
-        return max(1, num_train_clips)
-
-    if hw.device_type != "cuda":
-        # On CPU, moderate batch sizes (32-64) maximize L2/L3 cache efficiency
-        cpu_bs = 64 if hw.cpu_logical >= 8 else 32
-        return min(cpu_bs, dataset_cap)
-
-    device = torch.device("cuda")
-    was_training = model.training
-    was_qat = getattr(model, "qat_enabled", False)
-    model.train(True)
-    if hasattr(model, "set_qat"):
-        model.set_qat(True, freeze_scales=False)
-
-    best_bs = min_bs
-    budget = int(hw.vram_total_bytes * vram_target_frac)
-    cand = min_bs
-    while cand <= dataset_cap:
-        try:
-            torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats(device)
-            erb = torch.zeros((cand, seq_len, 32, 4), device=device, dtype=torch.float32)
-            lf = torch.zeros((cand, seq_len, 48, 3), device=device, dtype=torch.float32)
-            e_c = torch.full((cand, seq_len, 254), 0.25, device=device, dtype=torch.float32)
-            s_c = torch.full((cand, seq_len, 254), 0.15, device=device, dtype=torch.float32)
-            vad = torch.ones((cand, seq_len), device=device, dtype=torch.float32)
-
-            out, _ = model(erb, lf)
-            loss, _ = criterion(out, e_c, s_c, vad, compressed_inputs=True)
-            loss.backward()
-            peak = int(torch.cuda.max_memory_allocated(device))
-            model.zero_grad(set_to_none=True)
-            del erb, lf, e_c, s_c, vad, out, loss
-            torch.cuda.empty_cache()
-            if peak <= budget:
-                best_bs = cand
-                cand *= 2
-            else:
-                break
-        except RuntimeError as exc:
-            if "out of memory" in str(exc).lower():
-                model.zero_grad(set_to_none=True)
-                torch.cuda.empty_cache()
-                break
-            raise
-
-    if hasattr(model, "set_qat"):
-        model.set_qat(was_qat, freeze_scales=False)
-    model.train(was_training)
-    torch.cuda.empty_cache()
+    """Auto-probe the largest safe batch size for the actual GPU/CPU."""
+    best_bs, _ = probe_batch_and_vram(
+        model=model,
+        criterion=criterion,
+        seq_len=seq_len,
+        num_train_clips=num_train_clips,
+        hw=hw,
+        min_bs=min_bs,
+        max_bs=max_bs,
+        vram_target_frac=vram_target_frac,
+    )
     return best_bs
 
 

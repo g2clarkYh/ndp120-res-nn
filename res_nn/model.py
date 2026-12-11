@@ -1,8 +1,8 @@
-"""Vectorized + TorchScript-fused Dual-Path 32-ERB Subband + 48-Bin LF Harmonic + Fullband GRU."""
+"""Vectorized Dual-Path 32-ERB Subband + 48-Bin LF Harmonic + Fullband GRU."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -12,60 +12,45 @@ import torch.nn.functional as F
 from .band_layout import ErbBandLayout, build_erb_layout
 from .config import AudioDSPConfig, ModelConfig
 from .quant import (
+    INT8_SYM_MAX,
+    INT16_MAX,
+    INT16_MIN,
+    LUT_HALF_STEP,
     LUT_INTERVALS,
+    LUT_STEP_SHIFT,
     LUT_X_MAX_Q11,
+    Q11_SCALE,
     Q15_ONE,
     Q15_UNIT,
     SIGMOID_LUT_Q15_NP,
     QuantGRUCell,
     QuantLinear,
+    _ste_clamp,
     _ste_floor,
     _ste_round,
     lut_activation_q15,
 )
 
+Q15_HALF_UNIT = float(Q15_UNIT // 2)  # 16384.0: half-LSB rounding bias for Q15 right-shift
+Q15_SCALE_F = float(Q15_UNIT)         # 32768.0
+Q15_TO_Q11_HALF = 8.0                 # 2^4 / 2: nearest rounding bias for Q15 -> Q11 (>> 4)
+Q15_TO_Q11_DIV = 16.0                 # 2^4
+LUT_STEP_Q11 = 1 << LUT_STEP_SHIFT    # 512 Q11 units per LUT interval
 
-@torch.jit.script
-def _jit_ste_round(x: torch.Tensor) -> torch.Tensor:
-    return x + (torch.round(x) - x).detach()
-
-
-@torch.jit.script
-def _jit_ste_floor(x: torch.Tensor) -> torch.Tensor:
-    return x + (torch.floor(x) - x).detach()
-
-
-@torch.jit.script
-def _jit_ste_clamp(x: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
-    return x + (torch.clamp(x, lo, hi) - x).detach()
+_COMPILED_QAT_GATE_FN: Optional[Callable[..., torch.Tensor]] = None
+_COMPILED_QAT_GATE_FAILED: bool = False
 
 
-@torch.jit.script
-def _jit_lut_q15(x: torch.Tensor, lut_q15: torch.Tensor, is_sigmoid: bool) -> torch.Tensor:
-    smooth = torch.sigmoid(x) if is_sigmoid else torch.tanh(x)
-    x_q11 = torch.clamp(torch.round(x.detach() * 2048.0), -16384.0, 16384.0).to(torch.int64)
-    u = x_q11 + 16384
-    idx = torch.clamp(torch.div(u, 512, rounding_mode="floor"), 0, 63)
-    frac = u - idx * 512
-    y0 = lut_q15[idx].to(torch.int64)
-    y1 = lut_q15[idx + 1].to(torch.int64)
-    y_q15 = y0 + torch.div((y1 - y0) * frac + 256, 512, rounding_mode="floor")
-    y_f = y_q15.to(x.dtype) / 32768.0
-    return smooth + (y_f - smooth).detach()
-
-
-@torch.jit.script
 def _gru_scan_fp32(
     gx_seq: torch.Tensor,
     w_hh: torch.Tensor,
     b_hh: torch.Tensor,
     h0: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Fused C++ FP32 GRU recurrence over time (T, N, 3*H) -> (T, N, H), (N, H)."""
-    T = gx_seq.shape[0]
+    """Reference FP32 GRU recurrence over time (T, N, 3*H) -> (T, N, H), (N, H)."""
     h = h0
     hs: List[torch.Tensor] = []
-    for t in range(T):
+    for t in range(gx_seq.shape[0]):
         gh = F.linear(h, w_hh, b_hh)
         zx, rx, nx = gx_seq[t].chunk(3, dim=-1)
         zh, rh, nh = gh.chunk(3, dim=-1)
@@ -77,115 +62,155 @@ def _gru_scan_fp32(
     return torch.stack(hs, dim=0), h
 
 
-@torch.jit.script
-def _jit_lut_q15_from_q11(x_q11_f: torch.Tensor, lut_q15: torch.Tensor, is_sigmoid: bool) -> torch.Tensor:
+def _lut_q15_from_q11(x_q11_f: torch.Tensor, lut_q15: torch.Tensor, is_sigmoid: bool) -> torch.Tensor:
     """Fast LUT taking integer-scaled Q11 float tensor -> integer-scaled Q15 float tensor with STE."""
-    x_scaled = x_q11_f / 2048.0
-    smooth_q15 = (torch.sigmoid(x_scaled) if is_sigmoid else torch.tanh(x_scaled)) * 32768.0
-    x_q11 = torch.clamp(torch.round(x_q11_f.detach()), -16384.0, 16384.0).to(torch.int64)
-    u = x_q11 + 16384
-    idx = torch.clamp(torch.div(u, 512, rounding_mode="floor"), 0, 63)
-    frac = u - idx * 512
+    x_scaled = x_q11_f / Q11_SCALE
+    smooth_q15 = (torch.sigmoid(x_scaled) if is_sigmoid else torch.tanh(x_scaled)) * Q15_SCALE_F
+    x_q11 = torch.clamp(torch.round(x_q11_f.detach()), -LUT_X_MAX_Q11, LUT_X_MAX_Q11).to(torch.int64)
+    u = x_q11 + LUT_X_MAX_Q11
+    idx = torch.clamp(u >> LUT_STEP_SHIFT, 0, LUT_INTERVALS - 1)
+    frac = u - (idx << LUT_STEP_SHIFT)
     y0 = lut_q15[idx].to(torch.int64)
     y1 = lut_q15[idx + 1].to(torch.int64)
-    y_q15 = (y0 + torch.div((y1 - y0) * frac + 256, 512, rounding_mode="floor")).to(x_q11_f.dtype)
+    y_q15 = (y0 + (((y1 - y0) * frac + LUT_HALF_STEP) >> LUT_STEP_SHIFT)).to(x_q11_f.dtype)
     return smooth_q15 + (y_q15 - smooth_q15).detach()
 
 
-@torch.jit.script
-def _gru_scan_qat(
-    gx_seq: torch.Tensor,
+def _gru_qat_gate_train(
+    gx_t: torch.Tensor,
+    gh_int: torch.Tensor,
+    h_int: torch.Tensor,
+    luts: Tuple[torch.Tensor, torch.Tensor],
+) -> torch.Tensor:
+    """Single-step QAT GRU gate + LUT update in fast float32 STE (safe for single-step torch.compile)."""
+    sig_lut, tanh_lut = luts
+    hdim = h_int.shape[-1]
+    zr_pre = _ste_clamp(gx_t[:, : 2 * hdim] + gh_int[:, : 2 * hdim], INT16_MIN, INT16_MAX)
+    z_q15, r_q15 = _lut_q15_from_q11(zr_pre, sig_lut, True).chunk(2, dim=-1)
+
+    rh_q11 = _ste_floor((r_q15 * gh_int[:, 2 * hdim :] + Q15_HALF_UNIT) / Q15_SCALE_F)
+    n_pre = _ste_clamp(gx_t[:, 2 * hdim :] + rh_q11, INT16_MIN, INT16_MAX)
+    n_q15 = _lut_q15_from_q11(n_pre, tanh_lut, False)
+    delta = _ste_floor((z_q15 * (h_int - n_q15) + Q15_HALF_UNIT) / Q15_SCALE_F)
+    return _ste_clamp(n_q15 + delta, INT16_MIN, INT16_MAX)
+
+
+def _gru_qat_gate_eval(
+    gx_t: torch.Tensor,
+    gh_int: torch.Tensor,
+    h_int: torch.Tensor,
+    luts: Tuple[torch.Tensor, torch.Tensor],
+) -> torch.Tensor:
+    """Single-step QAT GRU gate + LUT update with exact int64 arithmetic for 0-2 LSB HiFi3 parity."""
+    sig_lut, tanh_lut = luts
+    hdim = h_int.shape[-1]
+    zr_pre = _ste_clamp(gx_t[:, : 2 * hdim] + gh_int[:, : 2 * hdim], INT16_MIN, INT16_MAX)
+    z_q15, r_q15 = _lut_q15_from_q11(zr_pre, sig_lut, True).chunk(2, dim=-1)
+
+    nh_q11 = gh_int[:, 2 * hdim :]
+    rh_smooth = (r_q15 * nh_q11 + Q15_HALF_UNIT) / Q15_SCALE_F
+    rh_exact = ((r_q15.detach().to(torch.int64) * nh_q11.detach().to(torch.int64) + (Q15_UNIT // 2)) >> 15).to(h_int.dtype)
+    rh_q11 = rh_smooth + (rh_exact - rh_smooth).detach()
+
+    n_pre = _ste_clamp(gx_t[:, 2 * hdim :] + rh_q11, INT16_MIN, INT16_MAX)
+    n_q15 = _lut_q15_from_q11(n_pre, tanh_lut, False)
+
+    hn_smooth = torch.clamp(n_q15 + (z_q15 * (h_int - n_q15) + Q15_HALF_UNIT) / Q15_SCALE_F, INT16_MIN, INT16_MAX)
+    n_i64 = n_q15.detach().to(torch.int64)
+    z_i64 = z_q15.detach().to(torch.int64)
+    h_i64 = h_int.detach().to(torch.int64)
+    hn_exact = torch.clamp(n_i64 + ((z_i64 * (h_i64 - n_i64) + (Q15_UNIT // 2)) >> 15), -32768, 32767).to(h_int.dtype)
+    return hn_smooth + (hn_exact - hn_smooth).detach()
+
+
+def _run_qat_gate_step(
+    gx_t: torch.Tensor,
+    gh_int: torch.Tensor,
+    h_int: torch.Tensor,
+    luts: Tuple[torch.Tensor, torch.Tensor],
+    exact_int: bool,
+) -> torch.Tensor:
+    global _COMPILED_QAT_GATE_FN, _COMPILED_QAT_GATE_FAILED
+    if exact_int:
+        return _gru_qat_gate_eval(gx_t, gh_int, h_int, luts)
+    if (
+        h_int.is_cuda
+        and not _COMPILED_QAT_GATE_FAILED
+        and hasattr(torch, "compile")
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        try:
+            if _COMPILED_QAT_GATE_FN is None:
+                _COMPILED_QAT_GATE_FN = torch.compile(_gru_qat_gate_train, fullgraph=False)
+            return _COMPILED_QAT_GATE_FN(gx_t, gh_int, h_int, luts)
+        except Exception:
+            _COMPILED_QAT_GATE_FAILED = True
+            _COMPILED_QAT_GATE_FN = None
+    return _gru_qat_gate_train(gx_t, gh_int, h_int, luts)
+
+
+def _project_hh_qat(
+    h_int: torch.Tensor,
     w_hh_int: torch.Tensor,
     b_hh_int: torch.Tensor,
-    shift_div: float,
-    half: float,
+    scale_pair: Tuple[torch.Tensor, torch.Tensor],
+    exact_int: bool,
+) -> torch.Tensor:
+    shift_div, half = scale_pair
+    dot_h = F.linear(h_int, w_hh_int, None)
+    if not exact_int:
+        return _ste_clamp(_ste_floor((dot_h + half) / shift_div) + b_hh_int, INT16_MIN, INT16_MAX)
+    gh_smooth = torch.clamp((dot_h + half) / shift_div + b_hh_int, INT16_MIN, INT16_MAX)
+    with torch.no_grad():
+        shift_d = shift_div.to(torch.float64)
+        half_d = 0.5 * shift_d
+        dot_exact = F.linear(h_int.detach().double(), w_hh_int.detach().double(), None)
+        gh_exact = torch.clamp(
+            torch.floor((dot_exact + half_d) / shift_d) + b_hh_int.detach().double(),
+            INT16_MIN,
+            INT16_MAX,
+        ).to(h_int.dtype)
+    return gh_smooth + (gh_exact - gh_smooth).detach()
+
+
+def _gru_scan_qat(
+    gx_seq: torch.Tensor,
+    hh_params: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     h0: torch.Tensor,
-    sig_lut: torch.Tensor,
-    tanh_lut: torch.Tensor,
+    luts: Tuple[torch.Tensor, torch.Tensor],
     exact_int: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Fused C++ HiFi3-bit-exact QAT GRU recurrence in native Q11/Q15 integer-scaled units."""
-    T = gx_seq.shape[0]
-    hdim = h0.shape[-1]
-    gx_q11_seq = _jit_ste_round(gx_seq * 2048.0)
-    h_int = _jit_ste_clamp(_jit_ste_round(h0 * 32768.0), -32768.0, 32767.0)
+    """HiFi3-bit-exact QAT GRU recurrence in native Q11/Q15 integer-scaled units (zero .item() sync)."""
+    w_hh_int, b_hh_int, shift_div, half = hh_params
+    scale_pair = (shift_div, half)
+    gx_q11_seq = _ste_round(gx_seq * Q11_SCALE)
+    h_int = _ste_clamp(_ste_round(h0 * Q15_SCALE_F), INT16_MIN, INT16_MAX)
     hs: List[torch.Tensor] = []
-    for t in range(T):
-        dot_h = F.linear(h_int, w_hh_int, None)
-        if exact_int:
-            gh_smooth = torch.clamp((dot_h + half) / shift_div + b_hh_int, -32768.0, 32767.0)
-            dot_exact = F.linear(h_int.detach().to(torch.float64), w_hh_int.detach().to(torch.float64), None)
-            gh_exact = torch.clamp(
-                torch.floor((dot_exact + half) / shift_div) + b_hh_int.detach().to(torch.float64),
-                -32768.0,
-                32767.0,
-            ).to(h_int.dtype)
-            gh_int = gh_smooth + (gh_exact - gh_smooth).detach()
-        else:
-            gh_int = _jit_ste_clamp(_jit_ste_floor((dot_h + half) / shift_div) + b_hh_int, -32768.0, 32767.0)
-
-        gx_t = gx_q11_seq[t]
-        # Fuse z and r gates into a single (N, 2*H) LUT call (cuts LUT kernel launches in half)
-        zr_pre_q11 = _jit_ste_clamp(gx_t[:, : 2 * hdim] + gh_int[:, : 2 * hdim], -32768.0, 32767.0)
-        zr_q15 = _jit_lut_q15_from_q11(zr_pre_q11, sig_lut, True)
-        z_q15, r_q15 = zr_q15.chunk(2, dim=-1)
-
-        nx_q11 = gx_t[:, 2 * hdim :]
-        nh_q11 = gh_int[:, 2 * hdim :]
-        if exact_int:
-            rh_smooth = (r_q15 * nh_q11 + 16384.0) / 32768.0
-            rh_exact = torch.div(
-                r_q15.detach().to(torch.int64) * nh_q11.detach().to(torch.int64) + 16384,
-                32768,
-                rounding_mode="floor",
-            ).to(h_int.dtype)
-            rh_q11 = rh_smooth + (rh_exact - rh_smooth).detach()
-        else:
-            rh_q11 = _jit_ste_floor((r_q15 * nh_q11 + 16384.0) / 32768.0)
-
-        n_pre_q11 = _jit_ste_clamp(nx_q11 + rh_q11, -32768.0, 32767.0)
-        n_q15 = _jit_lut_q15_from_q11(n_pre_q11, tanh_lut, False)
-
-        if exact_int:
-            hn_smooth = torch.clamp(n_q15 + (z_q15 * (h_int - n_q15) + 16384.0) / 32768.0, -32768.0, 32767.0)
-            n_i64 = n_q15.detach().to(torch.int64)
-            h_i64 = h_int.detach().to(torch.int64)
-            z_i64 = z_q15.detach().to(torch.int64)
-            hn_exact = torch.clamp(
-                n_i64 + torch.div(z_i64 * (h_i64 - n_i64) + 16384, 32768, rounding_mode="floor"),
-                -32768,
-                32767,
-            ).to(h_int.dtype)
-            h_int = hn_smooth + (hn_exact - hn_smooth).detach()
-        else:
-            h_int = _jit_ste_clamp(
-                n_q15 + _jit_ste_floor((z_q15 * (h_int - n_q15) + 16384.0) / 32768.0),
-                -32768.0,
-                32767.0,
-            )
+    for t in range(gx_seq.shape[0]):
+        gh_int = _project_hh_qat(h_int, w_hh_int, b_hh_int, scale_pair, exact_int)
+        h_int = _run_qat_gate_step(gx_q11_seq[t], gh_int, h_int, luts, exact_int)
         hs.append(h_int)
-    return torch.stack(hs, dim=0) / 32768.0, h_int / 32768.0
+    return torch.stack(hs, dim=0) / Q15_SCALE_F, h_int / Q15_SCALE_F
 
 
-@torch.jit.script
 def _smooth_p_bar_fp32(
     p_sp: torch.Tensor,
     p_bar0: torch.Tensor,
     att: float,
     rel: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    T = p_sp.shape[1]
+    att_t = torch.tensor(att, device=p_sp.device, dtype=p_sp.dtype)
+    rel_t = torch.tensor(rel, device=p_sp.device, dtype=p_sp.dtype)
     p_bar = p_bar0
     outs: List[torch.Tensor] = []
-    for t in range(T):
+    for t in range(p_sp.shape[1]):
         ps = p_sp[:, t]
-        alpha = torch.where(ps > p_bar, torch.full_like(p_bar, att), torch.full_like(p_bar, rel))
+        alpha = torch.where(ps > p_bar, att_t, rel_t)
         p_bar = alpha * p_bar + (1.0 - alpha) * ps
         outs.append(p_bar)
     return torch.stack(outs, dim=1), p_bar
 
 
-@torch.jit.script
 def _smooth_p_bar_qat(
     p_sp: torch.Tensor,
     p_bar0: torch.Tensor,
@@ -194,18 +219,21 @@ def _smooth_p_bar_qat(
     att_q15: int,
     rel_q15: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    T = p_sp.shape[1]
+    att_t = torch.tensor(att, device=p_sp.device, dtype=p_sp.dtype)
+    rel_t = torch.tensor(rel, device=p_sp.device, dtype=p_sp.dtype)
+    att_q = torch.tensor(att_q15, device=p_sp.device, dtype=torch.int64)
+    rel_q = torch.tensor(rel_q15, device=p_sp.device, dtype=torch.int64)
     p_bar = p_bar0
     outs: List[torch.Tensor] = []
-    for t in range(T):
+    for t in range(p_sp.shape[1]):
         ps = p_sp[:, t]
-        ps_q = torch.clamp(torch.round(ps.detach() * 32768.0), 0.0, 32767.0).to(torch.int64)
-        pb_q = torch.clamp(torch.round(p_bar.detach() * 32768.0), 0.0, 32767.0).to(torch.int64)
-        a_q = torch.where(ps_q > pb_q, torch.full_like(pb_q, att_q15), torch.full_like(pb_q, rel_q15))
-        pb_new = torch.div(a_q * pb_q + (32768 - a_q) * ps_q + 16384, 32768, rounding_mode="floor")
-        p_bar_q = pb_new.to(p_sp.dtype) / 32768.0
+        ps_q = torch.clamp(torch.round(ps.detach() * Q15_SCALE_F), 0.0, float(Q15_ONE)).to(torch.int64)
+        pb_q = torch.clamp(torch.round(p_bar.detach() * Q15_SCALE_F), 0.0, float(Q15_ONE)).to(torch.int64)
+        a_q = torch.where(ps_q > pb_q, att_q, rel_q)
+        pb_new = (a_q * pb_q + (Q15_UNIT - a_q) * ps_q + (Q15_UNIT // 2)) >> 15
+        p_bar_q = pb_new.to(p_sp.dtype) / Q15_SCALE_F
 
-        alpha = torch.where(ps > p_bar, torch.full_like(p_bar, att), torch.full_like(p_bar, rel))
+        alpha = torch.where(ps > p_bar, att_t, rel_t)
         p_bar_s = alpha * p_bar + (1.0 - alpha) * ps
         p_bar = p_bar_s + (p_bar_q - p_bar_s).detach()
         outs.append(p_bar)
@@ -274,7 +302,7 @@ class ResNNDualPathGru(nn.Module):
             if isinstance(mod, QuantLinear):
                 mod.qat_enabled = bool(enabled)
                 mod.scale_frozen = bool(freeze_scales)
-                if enabled:
+                if enabled and not freeze_scales:
                     mod.refresh_w_q()
             elif isinstance(mod, QuantGRUCell):
                 mod.qat_enabled = bool(enabled)
@@ -321,7 +349,7 @@ class ResNNDualPathGru(nn.Module):
         x_seq: torch.Tensor,
         h0: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Run ``cell`` over ``x_seq (T, N, in_dim)``: cuDNN fused GRU in FP32, TorchScript in QAT."""
+        """Run ``cell`` over ``x_seq (T, N, in_dim)``: cuDNN fused GRU in FP32, single-step compiled in QAT."""
         if not self.qat_enabled:
             hdim = cell.hidden_size
             # QuantGRUCell stores gates as (z, r, n); PyTorch/cuDNN _VF.gru expects (r, z, n)
@@ -344,7 +372,7 @@ class ResNNDualPathGru(nn.Module):
                 True,
                 1,
                 0.0,
-                False,
+                self.training,
                 False,
                 False,
             )
@@ -353,18 +381,19 @@ class ResNNDualPathGru(nn.Module):
         gx_seq = cell.ih(x_seq)  # single batched GEMM across all T frames
         if cell.hh.training and not cell.hh.scale_frozen:
             cell.hh.refresh_w_q()
-        wq = int(cell.hh.w_q.item())
-        rshift = cell.hh.in_q + wq - cell.hh.out_q
-        if rshift < 1:
-            wq = cell.hh.out_q - cell.hh.in_q + 1
-            cell.hh.w_q.fill_(wq)
-            rshift = 1
-        w_int = _jit_ste_clamp(_jit_ste_round(cell.hh.weight * float(1 << wq)), -127.0, 127.0)
-        b_int = _jit_ste_clamp(_jit_ste_round(cell.hh.bias * float(1 << cell.hh.out_q)), -32768.0, 32767.0)
-        shift_div = float(1 << rshift)
-        half = float(1 << (rshift - 1))
+        wq_t, rshift_t = cell.hh._effective_q_tensors()
+        w_scale = torch.exp2(wq_t.to(x_seq.dtype))
+        out_scale = float(1 << cell.hh.out_q)
+        w_int = _ste_clamp(_ste_round(cell.hh.weight * w_scale), -INT8_SYM_MAX, INT8_SYM_MAX)
+        b_int = _ste_clamp(_ste_round(cell.hh.bias * out_scale), INT16_MIN, INT16_MAX)
+        shift_div = torch.exp2(rshift_t.to(x_seq.dtype))
+        half = 0.5 * shift_div
         return _gru_scan_qat(
-            gx_seq, w_int, b_int, shift_div, half, h0, cell.sigmoid_lut, cell.tanh_lut, not self.training
+            gx_seq,
+            (w_int, b_int, shift_div, half),
+            h0,
+            (cell.sigmoid_lut, cell.tanh_lut),
+            not self.training,
         )
 
     def _interpolate_erb(self, m_erb: torch.Tensor) -> torch.Tensor:
@@ -433,7 +462,7 @@ class ResNNDualPathGru(nn.Module):
 
         # 4. Batched output heads across all (B, T) at once
         if self.qat_enabled:
-            h_fb_q11 = _ste_floor((_ste_round(h_fb_seq * float(Q15_UNIT)) + 8.0) / 16.0) / 2048.0
+            h_fb_q11 = _ste_floor((_ste_round(h_fb_seq * Q15_SCALE_F) + Q15_TO_Q11_HALF) / Q15_TO_Q11_DIV) / Q11_SCALE
         else:
             h_fb_q11 = h_fb_seq
 
