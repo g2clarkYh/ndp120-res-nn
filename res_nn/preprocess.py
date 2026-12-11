@@ -63,6 +63,8 @@ LOCAL_DECODE_MAX_THREADS = 8
 TAR_INFLIGHT_FACTOR = 2          # caps in-memory compressed blobs during shards.tar streaming (<= ~256 MB)
 TAR_COPY_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MB sequential copy buffer for Drive -> NVMe tar staging
 TAR_HDR_PEEK_BYTES = 4096        # sufficient to parse RSNNSHD1 JSON header (~300 B)
+MMAP_FLUSH_EVERY_SHARDS = 16     # flush & evict Linux page cache every ~400 MB so cgroup RAM stays < 2 GB
+MMAP_READ_MIN_FREE_RAM_BYTES = 8 * (1024 ** 3)  # evict mmap page cache if available RAM < 8 GiB on Linux
 COLD_EXACT_SCAN_LIMIT = 16       # local directories with <=16 shards scan all headers directly (<5 ms)
 PROGRESS_BAR_MIN_ITEMS = 8       # show tqdm when reading/staging enough shards locally
 # Compact RAM layout in InMemoryShardDataset:
@@ -699,6 +701,11 @@ class ShardDataset(Dataset):
             self.shard_groups.append(list(range(start, start + n_clips)))
         self._lru: OrderedDict[int, Dict[str, np.ndarray]] = OrderedDict()
 
+    def evict_os_page_cache(self) -> None:
+        """Advise Linux kernel to drop clean mmap page cache when free container RAM gets tight."""
+        for name, _, _ in _MMAP_FIELDS:
+            _evict_path_cache(self.mmap_dir / f"{name}.bin")
+
     def __len__(self) -> int:
         return len(self._index)
 
@@ -897,12 +904,24 @@ def _populate_from_loose(
         for item in it_s:
             results.append(_load_one(item))
     else:
-        with ThreadPoolExecutor(max_workers=n_threads) as ex:
-            it_res = ex.map(_load_one, slots)
-            if show_bar:
-                it_res = tqdm(it_res, total=n_shards, desc=desc)
-            for r in it_res:
-                results.append(r)
+        max_inflight = max(2, n_threads * TAR_INFLIGHT_FACTOR)
+        pbar = tqdm(total=n_shards, desc=desc) if show_bar else None
+        pending: deque = deque()
+        try:
+            with ThreadPoolExecutor(max_workers=n_threads) as ex:
+                for item in slots:
+                    pending.append(ex.submit(_load_one, item))
+                    if len(pending) >= max_inflight:
+                        results.append(pending.popleft().result())
+                        if pbar is not None:
+                            pbar.update(1)
+                while pending:
+                    results.append(pending.popleft().result())
+                    if pbar is not None:
+                        pbar.update(1)
+        finally:
+            if pbar is not None:
+                pbar.close()
 
     results.sort(key=lambda x: x[0])
     meta_map = {name: {"size": sz, "n_clips": n_c, "n_frames": n_f} for _, _, name, sz, n_c, n_f, _ in results}
@@ -968,6 +987,11 @@ class InMemoryShardDataset(Dataset):
         self.vad = self.vad.to(device)
         return self
 
+    def evict_os_page_cache(self) -> None:
+        """Advise Linux kernel to drop clean mmap page cache when free container RAM gets tight."""
+        for name, _, _ in _MMAP_FIELDS:
+            _evict_path_cache(self.mmap_dir / f"{name}.bin")
+
     def __len__(self) -> int:
         return int(self.erb_q8.shape[0])
 
@@ -1006,6 +1030,167 @@ def _is_valid_mmap_cache(mmap_dir: Path, source_sig: Dict[str, Any]) -> Optional
     return total_clips, n_frames
 
 
+def _evict_fd_cache(fd: int) -> None:
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
+
+def _evict_path_cache(path: Path) -> None:
+    if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
+        return
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _linux_avail_ram_bytes() -> Optional[int]:
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return None
+    try:
+        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except Exception:
+        return None
+    return None
+
+
+def _append_decoded_to_files(files: Dict[str, Any], d: Dict[str, np.ndarray]) -> Tuple[int, int]:
+    """Append one decoded shard sequentially to the 6 flat NVMe binary files."""
+    files["erb_q8"].write(np.ascontiguousarray(d["erb_q8"], dtype=np.int16).tobytes())
+    files["lf_q8"].write(np.ascontiguousarray(d["lf_q8"], dtype=np.int16).tobytes())
+    files["e_c"].write(np.ascontiguousarray(_q13_to_fp16(d["e_c_q13"]), dtype=np.float16).tobytes())
+    files["s_c"].write(np.ascontiguousarray(_q13_to_fp16(d["s_c_q13"]), dtype=np.float16).tobytes())
+    files["vad"].write(np.ascontiguousarray(d["vad"], dtype=np.uint8).tobytes())
+    files["scenario"].write(np.ascontiguousarray(d["scenario"], dtype=np.uint8).tobytes())
+    return int(d["vad"].shape[0]), int(d["vad"].shape[1])
+
+
+def _flush_and_evict_files(files: Dict[str, Any]) -> None:
+    for f_obj in files.values():
+        f_obj.flush()
+        try:
+            os.fsync(f_obj.fileno())
+        except OSError:
+            pass
+        _evict_fd_cache(f_obj.fileno())
+
+
+def _stream_tar_to_files(
+    tar_path: Path,
+    files: Dict[str, Any],
+    max_shards: Optional[int],
+    decode_threads: int,
+    desc: str,
+) -> Tuple[int, int, Dict[str, Dict[str, int]]]:
+    """Stream ``shards.tar`` -> multi-core Zstd decode -> sequential NVMe write + periodic fadvise."""
+    cached_items = _tar_index_records(tar_path.parent, max_shards=max_shards)
+    total_hint = len(cached_items) if cached_items is not None else None
+    n_threads = max(1, int(decode_threads))
+    max_inflight = max(2, n_threads * TAR_INFLIGHT_FACTOR)
+    pbar = tqdm(total=total_hint, desc=desc) if (tqdm is not None and (is_slow_fuse_mount(tar_path) or (total_hint or 99) > PROGRESS_BAR_MIN_ITEMS)) else None
+
+    total_clips = 0
+    n_frames = 250
+    written_shards = 0
+    meta_map: Dict[str, Dict[str, int]] = {}
+    pending: deque = deque()
+
+    def _drain_one() -> None:
+        nonlocal total_clips, n_frames, written_shards
+        name, sz, d = pending.popleft().result()
+        n_c, n_f = _append_decoded_to_files(files, d)
+        total_clips += n_c
+        n_frames = n_f
+        meta_map[name] = {"size": sz, "n_clips": n_c, "n_frames": n_f}
+        written_shards += 1
+        if written_shards % MMAP_FLUSH_EVERY_SHARDS == 0:
+            _flush_and_evict_files(files)
+        if pbar is not None:
+            pbar.update(1)
+
+    try:
+        with ThreadPoolExecutor(max_workers=n_threads) as ex, tarfile.open(tar_path, mode="r|") as tf:
+            seen = 0
+            for member in tf:
+                if not (member.isfile() and _is_shard_member_name(member.name)):
+                    continue
+                if max_shards is not None and seen >= int(max_shards):
+                    break
+                f_obj = tf.extractfile(member)
+                if f_obj is None:
+                    continue
+                blob = f_obj.read()
+                m_name = Path(member.name).name
+                pending.append(ex.submit(lambda n, s, b: (n, s, load_compressed_shard_bytes(b, n)), m_name, len(blob), blob))
+                seen += 1
+                if len(pending) >= max_inflight:
+                    _drain_one()
+            while pending:
+                _drain_one()
+    finally:
+        if pbar is not None:
+            pbar.close()
+    return total_clips, n_frames, meta_map
+
+
+def _stream_loose_to_files(
+    shard_dir: Path,
+    entries: List[Tuple[Path, int]],
+    files: Dict[str, Any],
+    decode_threads: int,
+    desc: str,
+) -> Tuple[int, int, Dict[str, Dict[str, int]]]:
+    """Bounded-queue loose-shard decode -> sequential NVMe write + periodic fadvise (RAM < 2 GB)."""
+    n_shards = len(entries)
+    max_w = DRIVE_FUSE_MAX_THREADS if is_slow_fuse_mount(shard_dir) else int(decode_threads)
+    n_threads = max(1, min(max_w, n_shards))
+    max_inflight = max(2, n_threads * TAR_INFLIGHT_FACTOR)
+    show_bar = tqdm is not None and (is_slow_fuse_mount(shard_dir) or n_shards > PROGRESS_BAR_MIN_ITEMS)
+    pbar = tqdm(total=n_shards, desc=desc) if show_bar else None
+
+    total_clips = 0
+    n_frames = 250
+    written_shards = 0
+    meta_map: Dict[str, Dict[str, int]] = {}
+    pending: deque = deque()
+
+    def _drain_one() -> None:
+        nonlocal total_clips, n_frames, written_shards
+        name, sz, d = pending.popleft().result()
+        n_c, n_f = _append_decoded_to_files(files, d)
+        total_clips += n_c
+        n_frames = n_f
+        meta_map[name] = {"size": sz, "n_clips": n_c, "n_frames": n_f}
+        written_shards += 1
+        if written_shards % MMAP_FLUSH_EVERY_SHARDS == 0:
+            _flush_and_evict_files(files)
+        if pbar is not None:
+            pbar.update(1)
+
+    try:
+        with ThreadPoolExecutor(max_workers=n_threads) as ex:
+            for p, sz in entries:
+                pending.append(ex.submit(lambda path, s: (path.name, s, load_compressed_shard(path)), p, sz))
+                if len(pending) >= max_inflight:
+                    _drain_one()
+            while pending:
+                _drain_one()
+    finally:
+        if pbar is not None:
+            pbar.close()
+    return total_clips, n_frames, meta_map
+
+
 def _build_mmap_files(
     shard_dir: Path,
     mmap_dir: Path,
@@ -1013,27 +1198,30 @@ def _build_mmap_files(
     max_shards: Optional[int],
     decode_threads: int,
 ) -> Tuple[int, int]:
-    """Single-pass decode from ``shards.tar`` or loose shards into flat local NVMe binary files."""
-    tar_path, entries, alloc_clips, n_frames, exact_hdrs, first_clips = _plan_buffer_allocation(shard_dir, max_shards)
-    mmap_dir.mkdir(parents=True, exist_ok=True)
-
-    mm_w: Dict[str, np.ndarray] = {}
-    for name, dt, tail in _MMAP_FIELDS:
-        shape = _mmap_field_shape(name, alloc_clips, n_frames, tail)
-        mm_w[name] = np.memmap(mmap_dir / f"{name}.bin", dtype=dt, mode="w+", shape=shape)
-
-    desc = f"BuildMmap->{mmap_dir.name}"
-    if tar_path is not None:
-        assert exact_hdrs is not None
-        actual_clips = _populate_from_tar(tar_path, mm_w, exact_hdrs, decode_threads, desc)
-    else:
-        actual_clips = _populate_from_loose(
-            shard_dir, entries, mm_w, (exact_hdrs, first_clips, alloc_clips, decode_threads), desc
+    """Stream-decode directly to flat local NVMe files using sequential I/O + fadvise (RAM < 2 GB, 0 header scans)."""
+    tar_path = get_shards_tar_path(shard_dir)
+    entries = [] if tar_path is not None else _scan_shard_entries(shard_dir, max_shards=max_shards)
+    if tar_path is None and not entries:
+        raise FileNotFoundError(
+            f"No shard_*{SHARD_SUFFIX}, shard_*.npz, or {SHARDS_TAR_FILENAME} found in {shard_dir}"
         )
+    mmap_dir.mkdir(parents=True, exist_ok=True)
+    desc = f"BuildMmap->{mmap_dir.name}"
+    files: Dict[str, Any] = {}
+    try:
+        for name, _, _ in _MMAP_FIELDS:
+            files[name] = open(mmap_dir / f"{name}.bin", "wb")
+        if tar_path is not None:
+            actual_clips, n_frames, meta_map = _stream_tar_to_files(tar_path, files, max_shards, decode_threads, desc)
+        else:
+            actual_clips, n_frames, meta_map = _stream_loose_to_files(shard_dir, entries, files, decode_threads, desc)
+        _flush_and_evict_files(files)
+    finally:
+        for f_obj in files.values():
+            f_obj.close()
 
-    for arr in mm_w.values():
-        arr.flush()  # type: ignore[attr-defined]
-    mm_w.clear()
+    if meta_map:
+        save_shard_index(shard_dir, meta_map)
 
     meta = {
         "version": MMAP_META_VERSION,
@@ -1098,6 +1286,11 @@ class MmapShardDataset(Dataset):
         self.vad = torch.from_numpy(self._mmaps["vad"])
         self.scenario = torch.from_numpy(self._mmaps["scenario"])
 
+    def evict_os_page_cache(self) -> None:
+        """Advise Linux kernel to drop clean mmap page cache when free container RAM gets tight."""
+        for name, _, _ in _MMAP_FIELDS:
+            _evict_path_cache(self.mmap_dir / f"{name}.bin")
+
     def __len__(self) -> int:
         return int(self.erb_q8.shape[0])
 
@@ -1153,6 +1346,11 @@ class ChunkedMmapBatchLoader:
         self.chunk_clips = max(1, int(chunk_clips))
         self._epoch = 0
 
+    def evict_os_page_cache(self) -> None:
+        """Advise Linux kernel to drop clean mmap page cache when free container RAM gets tight."""
+        for name, _, _ in _MMAP_FIELDS:
+            _evict_path_cache(self.mmap_dir / f"{name}.bin")
+
     def __len__(self) -> int:
         return (len(self.ds) + self.batch_size - 1) // self.batch_size
 
@@ -1179,6 +1377,9 @@ class ChunkedMmapBatchLoader:
             for k in _BATCH_TENSOR_KEYS:
                 buf[k][pos : pos + ln].copy_(src[k][c0:c1])
             pos += ln
+        avail = _linux_avail_ram_bytes()
+        if avail is not None and avail < MMAP_READ_MIN_FREE_RAM_BYTES:
+            self.ds.evict_os_page_cache()
         return buf
 
     def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
@@ -1248,6 +1449,11 @@ class ShardRingBatchLoader:
         self.decode_threads = max(1, min(max_w, max(1, int(stats["num_shards"]))))
         self.window_shards = max(1, int(window_shards))
         self._epoch = 0
+
+    def evict_os_page_cache(self) -> None:
+        """Advise Linux kernel to drop clean mmap page cache when free container RAM gets tight."""
+        for name, _, _ in _MMAP_FIELDS:
+            _evict_path_cache(self.mmap_dir / f"{name}.bin")
 
     def __len__(self) -> int:
         return (self.total_clips + self.batch_size - 1) // self.batch_size
@@ -1357,6 +1563,11 @@ class ShardWindowBatchSampler(Sampler):
         self.shuffle = bool(shuffle)
         self.seed = int(seed)
         self._epoch = 0
+
+    def evict_os_page_cache(self) -> None:
+        """Advise Linux kernel to drop clean mmap page cache when free container RAM gets tight."""
+        for name, _, _ in _MMAP_FIELDS:
+            _evict_path_cache(self.mmap_dir / f"{name}.bin")
 
     def __len__(self) -> int:
         return (len(self.dataset) + self.batch_size - 1) // self.batch_size
