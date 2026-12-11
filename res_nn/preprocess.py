@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import argparse
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import io
 import json
 import multiprocessing as mp
 import os
 from pathlib import Path
 import random
 import shutil
+import tarfile
 import tempfile
 import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -28,7 +30,9 @@ from .shard_codec import (
     SHARD_SUFFIX,
     is_valid_shard_file,
     load_compressed_shard,
+    load_compressed_shard_bytes,
     read_shard_header,
+    read_shard_header_bytes,
     save_compressed_shard,
 )
 
@@ -48,15 +52,19 @@ except Exception:
 
 SHARD_INDEX_FILENAME = "shard_index.json"
 SHARD_INDEX_VERSION = 1
+SHARDS_TAR_FILENAME = "shards.tar"
 MMAP_META_FILENAME = "mmap_meta.json"
 MMAP_META_VERSION = 1
 MMAP_CHUNK_CLIPS = 16            # ~6.2 MB sequential NVMe read across arrays (>90% peak NVMe throughput)
 MMAP_POOL_BATCH_MULT = 8         # bounded mixing buffer = 8 * batch_size clips (~0.4-1.6 GB RAM)
 RING_WINDOW_SHARDS = 8           # bounded ~312 MB RAM ring window for compressed .shd.zst streaming
-DRIVE_FUSE_MAX_THREADS = 4       # prevents Google Drive FUSE RPC throttling
+DRIVE_FUSE_MAX_THREADS = 2       # gentle concurrency on loose Drive FUSE files to avoid HTTP 429 burst throttling
 LOCAL_DECODE_MAX_THREADS = 8
-COLD_EXACT_SCAN_LIMIT = 16       # directories with <=16 shards scan all headers directly (<5 ms)
-PROGRESS_BAR_MIN_ITEMS = 8       # show tqdm when reading/staging enough shards to matter
+TAR_INFLIGHT_FACTOR = 2          # caps in-memory compressed blobs during shards.tar streaming (<= ~256 MB)
+TAR_COPY_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MB sequential copy buffer for Drive -> NVMe tar staging
+TAR_HDR_PEEK_BYTES = 4096        # sufficient to parse RSNNSHD1 JSON header (~300 B)
+COLD_EXACT_SCAN_LIMIT = 16       # local directories with <=16 shards scan all headers directly (<5 ms)
+PROGRESS_BAR_MIN_ITEMS = 8       # show tqdm when reading/staging enough shards locally
 # Compact RAM layout in InMemoryShardDataset:
 # erb_q8 (int16: 32*4*2=256 B) + lf_q8 (int16: 48*3*2=288 B)
 # + e_c (float16: 254*2=508 B) + s_c (float16: 254*2=508 B) + vad (uint8: 1 B) = 1561 B/frame
@@ -206,12 +214,96 @@ def resolve_shard_headers(
     return [resolved[p.name] for p, _ in entries]
 
 
+def get_shards_tar_path(shard_dir: Path | str) -> Optional[Path]:
+    """Return ``shard_dir/shards.tar`` if a non-empty consolidated TAR bundle exists."""
+    p = Path(shard_dir) / SHARDS_TAR_FILENAME
+    if p.is_file() and p.stat().st_size > 0:
+        return p
+    return None
+
+
+def _is_shard_member_name(name: str) -> bool:
+    base = Path(name).name
+    return base.startswith("shard_") and (base.endswith(SHARD_SUFFIX) or base.endswith(".npz"))
+
+
+def load_first_shard_sample(shard_dir: Path | str) -> Dict[str, np.ndarray]:
+    """Load the first shard from either loose ``.shd.zst`` files or a consolidated ``shards.tar``."""
+    root = Path(shard_dir)
+    entries = _scan_shard_entries(root, max_shards=1)
+    if entries:
+        return load_compressed_shard(entries[0][0])
+    tar_path = get_shards_tar_path(root)
+    if tar_path is not None:
+        with tarfile.open(tar_path, mode="r|") as tf:
+            for member in tf:
+                if member.isfile() and _is_shard_member_name(member.name):
+                    f_obj = tf.extractfile(member)
+                    if f_obj is not None:
+                        return load_compressed_shard_bytes(f_obj.read(), source_name=member.name)
+    raise FileNotFoundError(f"No shard_*{SHARD_SUFFIX}, shard_*.npz, or {SHARDS_TAR_FILENAME} found in {root}")
+
+
+def _tar_index_records(shard_dir: Path, max_shards: Optional[int] = None) -> Optional[List[Tuple[str, Dict[str, int]]]]:
+    raw = _read_raw_shard_index(shard_dir)
+    if not raw:
+        return None
+    items = sorted(
+        (name, rec)
+        for name, rec in raw.items()
+        if isinstance(rec, dict) and int(rec.get("n_clips", 0)) > 0 and int(rec.get("n_frames", 0)) > 0
+    )
+    if not items:
+        return None
+    if max_shards is not None:
+        items = items[: int(max_shards)]
+    return items
+
+
 def estimate_shard_dataset_sizes(
     shard_dir: Path | str,
     max_shards: Optional[int] = None,
 ) -> Dict[str, int]:
-    """Estimate disk & RAM footprints in O(1) via ``shard_index.json`` (or 2-shard sample when cold)."""
+    """Estimate disk & RAM footprints in O(1) via ``shard_index.json`` / ``shards.tar`` (or 2-shard sample)."""
     root = Path(shard_dir)
+    tar_path = get_shards_tar_path(root)
+    if tar_path is not None:
+        tar_size = int(tar_path.stat().st_size)
+        items = _tar_index_records(root, max_shards=max_shards)
+        if items is not None:
+            comp_bytes = tar_size if max_shards is None else sum(int(r.get("size", 0)) for _, r in items)
+            num_clips = sum(int(r["n_clips"]) for _, r in items)
+            seq_len = int(items[0][1]["n_frames"])
+            num_shards = len(items)
+            exact = 1
+        else:
+            with tarfile.open(tar_path, mode="r|") as tf:
+                first_hdr: Dict[str, object] = {}
+                first_sz = 1
+                for member in tf:
+                    if member.isfile() and _is_shard_member_name(member.name):
+                        f_obj = tf.extractfile(member)
+                        if f_obj is not None:
+                            first_hdr = read_shard_header_bytes(f_obj.read(TAR_HDR_PEEK_BYTES), member.name)
+                            first_sz = max(1, int(member.size))
+                            break
+            first_clips = int(first_hdr.get("n_clips", 0))
+            seq_len = int(first_hdr.get("n_frames", 250))
+            est_shards = max(1, int(round(tar_size / float(first_sz))))
+            num_shards = min(est_shards, int(max_shards)) if max_shards is not None else est_shards
+            num_clips = first_clips * num_shards
+            comp_bytes = tar_size if max_shards is None else first_sz * num_shards
+            exact = 0
+        ram_bytes = num_clips * seq_len * BYTES_PER_COMPACT_FRAME
+        return {
+            "compressed_bytes": comp_bytes,
+            "ram_bytes": ram_bytes,
+            "num_clips": num_clips,
+            "seq_len": seq_len,
+            "num_shards": num_shards,
+            "exact": exact,
+        }
+
     entries = _scan_shard_entries(root, max_shards=max_shards)
     if not entries:
         return {"compressed_bytes": 0, "ram_bytes": 0, "num_clips": 0, "seq_len": 250, "num_shards": 0, "exact": 1}
@@ -222,15 +314,15 @@ def estimate_shard_dataset_sizes(
         num_clips = sum(int(h["n_clips"]) for h in cached)
         seq_len = int(cached[0]["n_frames"])
         exact = 1
-    elif len(entries) <= COLD_EXACT_SCAN_LIMIT:
+    elif len(entries) <= COLD_EXACT_SCAN_LIMIT and not is_slow_fuse_mount(root):
         hdrs = resolve_shard_headers(root, entries, desc="Index")
         num_clips = sum(int(h["n_clips"]) for h in hdrs)
         seq_len = int(hdrs[0]["n_frames"])
         exact = 1
     else:
-        # Cold Drive FUSE fast path: sample only first and last shard (2 file opens instead of 2000+)
+        # Cold Drive FUSE fast path: sample only first and last shard (<=2 file opens instead of 2000+)
         first_hdr = read_shard_header(entries[0][0])
-        last_hdr = read_shard_header(entries[-1][0])
+        last_hdr = read_shard_header(entries[-1][0]) if len(entries) > 1 else first_hdr
         first_clips = int(first_hdr.get("n_clips", 0))
         last_clips = int(last_hdr.get("n_clips", first_clips))
         num_clips = first_clips * (len(entries) - 1) + last_clips
@@ -250,13 +342,20 @@ def estimate_shard_dataset_sizes(
 
 def _generate_one_shard(
     task: Tuple[int, Path, Dict[str, List[str]], int, int, AudioDSPConfig, SynthConfig, int]
-) -> str:
+) -> Tuple[str, str, int, int, int]:
     shard_idx, out_dir, manifest, clips_per_shard, base_seed, dsp_cfg, synth_cfg, zstd_level = task
     from .synthesizer import SynthClip, synthesize_clip_from_manifest
 
     shard_path = out_dir / f"shard_{shard_idx:05d}{SHARD_SUFFIX}"
     if is_valid_shard_file(shard_path):
-        return f"skip:{shard_path.name}"
+        hdr = read_shard_header(shard_path)
+        return (
+            "skip",
+            shard_path.name,
+            int(shard_path.stat().st_size),
+            int(hdr.get("n_clips", clips_per_shard)),
+            int(hdr.get("n_frames", 250)),
+        )
 
     rng = np.random.default_rng(base_seed + shard_idx * 10007)
     layout = build_erb_layout(dsp_cfg.sample_rate, dsp_cfg.fft_size)
@@ -326,7 +425,7 @@ def _generate_one_shard(
     finally:
         if tmp_path.exists():
             tmp_path.unlink()
-    return f"built:{shard_path.name}"
+    return ("built", shard_path.name, int(shard_path.stat().st_size), int(clips_per_shard), int(n_frames))
 
 
 def build_shards(
@@ -355,29 +454,95 @@ def build_shards(
 
     built = 0
     skipped = 0
+    meta_map: Dict[str, Dict[str, int]] = {}
     if n_workers == 1 or len(tasks) <= 1:
         iterator = tqdm(tasks, desc=f"Shards->{out_dir.name}") if tqdm is not None else tasks
         for t in iterator:
-            res = _generate_one_shard(t)
-            if res.startswith("built:"):
-                built += 1
-            else:
-                skipped += 1
+            tag, name, sz, n_c, n_f = _generate_one_shard(t)
+            meta_map[name] = {"size": sz, "n_clips": n_c, "n_frames": n_f}
+            built += int(tag == "built")
+            skipped += int(tag != "built")
     else:
         with mp.Pool(processes=n_workers, initializer=init_preprocess_worker) as pool:
             it = pool.imap_unordered(_generate_one_shard, tasks)
             if tqdm is not None:
                 it = tqdm(it, total=len(tasks), desc=f"Shards->{out_dir.name} ({n_workers}w)")
-            for res in it:
-                if res.startswith("built:"):
-                    built += 1
-                else:
-                    skipped += 1
+            for tag, name, sz, n_c, n_f in it:
+                meta_map[name] = {"size": sz, "n_clips": n_c, "n_frames": n_f}
+                built += int(tag == "built")
+                skipped += int(tag != "built")
 
-    entries = _scan_shard_entries(out_dir)
-    if entries:
-        resolve_shard_headers(out_dir, entries, desc="Index")
+    if meta_map:
+        save_shard_index(out_dir, meta_map)
     return {"built": built, "skipped": skipped, "total": int(num_shards)}
+
+
+def pack_shards_to_tar(shard_dir: Path | str, delete_loose: bool = False) -> Dict[str, int]:
+    """Consolidate loose ``shard_*.shd.zst`` files into one sequential ``shards.tar`` + ``shard_index.json``."""
+    root = Path(shard_dir)
+    entries = _scan_shard_entries(root)
+    tar_path = root / SHARDS_TAR_FILENAME
+    if not entries:
+        if tar_path.is_file() and tar_path.stat().st_size > 0:
+            return {"packed": 0, "tar_bytes": int(tar_path.stat().st_size), "deleted_loose": 0}
+        raise FileNotFoundError(f"No loose shard files found in {root}")
+
+    tmp_tar = root / f"{SHARDS_TAR_FILENAME}.{os.getpid()}.tmp"
+    meta_map: Dict[str, Dict[str, int]] = {}
+    total_src_bytes = 0
+    it_ent = tqdm(entries, desc=f"PackTar->{root.name}") if (tqdm is not None and len(entries) > 1) else entries
+    try:
+        with tarfile.open(tmp_tar, mode="w") as tf:
+            for p, sz in it_ent:
+                blob = p.read_bytes()
+                hdr = read_shard_header_bytes(blob, source_name=p.name)
+                info = tarfile.TarInfo(name=p.name)
+                info.size = len(blob)
+                tf.addfile(info, io.BytesIO(blob))
+                meta_map[p.name] = {
+                    "size": len(blob),
+                    "n_clips": int(hdr.get("n_clips", 0)),
+                    "n_frames": int(hdr.get("n_frames", 250)),
+                }
+                total_src_bytes += len(blob)
+        os.replace(tmp_tar, tar_path)
+    finally:
+        if tmp_tar.exists():
+            tmp_tar.unlink()
+
+    save_shard_index(root, meta_map)
+    tar_bytes = int(tar_path.stat().st_size)
+    if tar_bytes < total_src_bytes:
+        raise RuntimeError(f"TAR verification failed: {tar_bytes} < {total_src_bytes}")
+
+    deleted = 0
+    if delete_loose:
+        for p, _ in entries:
+            if p.exists():
+                p.unlink()
+                deleted += 1
+    return {"packed": len(entries), "tar_bytes": tar_bytes, "deleted_loose": deleted}
+
+
+def _copy_file_with_progress(src: Path, dst: Path, desc: str) -> None:
+    total = int(src.stat().st_size)
+    tmp = dst.parent / f"{dst.name}.{os.getpid()}.tmp"
+    pbar = tqdm(total=total, unit="B", unit_scale=True, desc=desc) if (tqdm is not None and total > TAR_COPY_CHUNK_BYTES) else None
+    try:
+        with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            while True:
+                buf = fin.read(TAR_COPY_CHUNK_BYTES)
+                if not buf:
+                    break
+                fout.write(buf)
+                if pbar is not None:
+                    pbar.update(len(buf))
+        os.replace(tmp, dst)
+    finally:
+        if pbar is not None:
+            pbar.close()
+        if tmp.exists():
+            tmp.unlink()
 
 
 def sync_shards_to_local_ssd(
@@ -385,10 +550,22 @@ def sync_shards_to_local_ssd(
     local_cache_dir: Path,
     max_shards: Optional[int] = None,
 ) -> Path:
-    """Incrementally mirror shards to local NVMe SSD with bounded concurrency and atomic writes."""
+    """Incrementally mirror ``shards.tar`` (1 Drive open) or loose shards to local NVMe SSD."""
     src = Path(drive_shard_dir)
     dst = Path(local_cache_dir)
     dst.mkdir(parents=True, exist_ok=True)
+
+    src_tar = get_shards_tar_path(src)
+    if src_tar is not None and max_shards is None:
+        dst_tar = dst / SHARDS_TAR_FILENAME
+        if not dst_tar.is_file() or int(dst_tar.stat().st_size) != int(src_tar.stat().st_size):
+            _copy_file_with_progress(src_tar, dst_tar, desc=f"StageTar->{dst.name}")
+        src_idx = src / SHARD_INDEX_FILENAME
+        dst_idx = dst / SHARD_INDEX_FILENAME
+        if src_idx.is_file() and (not dst_idx.is_file() or dst_idx.stat().st_size != src_idx.stat().st_size):
+            shutil.copy2(src_idx, dst_idx)
+        return dst
+
     src_entries = _scan_shard_entries(src, max_shards=max_shards)
     dst_sizes = {p.name: sz for p, sz in _scan_shard_entries(dst)}
     to_copy = [(sp, sz) for sp, sz in src_entries if dst_sizes.get(sp.name, -1) != sz]
@@ -403,14 +580,14 @@ def sync_shards_to_local_ssd(
             return sz
 
         n_threads = max(1, min(DRIVE_FUSE_MAX_THREADS, len(to_copy)))
+        show_bar = tqdm is not None and (is_slow_fuse_mount(src) or len(to_copy) > PROGRESS_BAR_MIN_ITEMS)
         with ThreadPoolExecutor(max_workers=n_threads) as ex:
             it_cp = ex.map(_copy_one, to_copy)
-            if tqdm is not None and len(to_copy) > PROGRESS_BAR_MIN_ITEMS:
+            if show_bar:
                 it_cp = tqdm(it_cp, total=len(to_copy), desc=f"StageNVMe->{dst.name}")
             for _ in it_cp:
                 pass
 
-    # Reuse source shard_index.json if valid; otherwise index on fast local NVMe and write back to source
     dst_entries = _scan_shard_entries(dst, max_shards=max_shards)
     src_idx = src / SHARD_INDEX_FILENAME
     dst_idx = dst / SHARD_INDEX_FILENAME
@@ -550,6 +727,200 @@ class ShardDataset(Dataset):
         }
 
 
+_MMAP_FIELDS: Tuple[Tuple[str, np.dtype, Tuple[int, ...]], ...] = (
+    ("erb_q8", np.dtype(np.int16), (32, 4)),
+    ("lf_q8", np.dtype(np.int16), (48, 3)),
+    ("e_c", np.dtype(np.float16), (ACTIVE_BIN_COUNT,)),
+    ("s_c", np.dtype(np.float16), (ACTIVE_BIN_COUNT,)),
+    ("vad", np.dtype(np.uint8), ()),
+    ("scenario", np.dtype(np.uint8), ()),
+)
+_BATCH_TENSOR_KEYS: Tuple[str, ...] = ("erb_q8", "lf_q8", "e_c", "s_c", "vad")
+
+
+def _mmap_field_shape(name: str, total_clips: int, n_frames: int, tail: Tuple[int, ...]) -> Tuple[int, ...]:
+    if name == "scenario":
+        return (total_clips,)
+    return (total_clips, n_frames) + tail
+
+
+def _write_decoded_slice(dst_bufs: Dict[str, np.ndarray], s0: int, d: Dict[str, np.ndarray]) -> int:
+    n = int(d["vad"].shape[0])
+    s1 = s0 + n
+    dst_bufs["erb_q8"][s0:s1] = d["erb_q8"]
+    dst_bufs["lf_q8"][s0:s1] = d["lf_q8"]
+    dst_bufs["e_c"][s0:s1] = _q13_to_fp16(d["e_c_q13"])
+    dst_bufs["s_c"][s0:s1] = _q13_to_fp16(d["s_c_q13"])
+    dst_bufs["vad"][s0:s1] = d["vad"]
+    dst_bufs["scenario"][s0:s1] = d["scenario"]
+    return n
+
+
+def _plan_buffer_allocation(
+    shard_dir: Path,
+    max_shards: Optional[int],
+) -> Tuple[Optional[Path], List[Tuple[Path, int]], int, int, Optional[List[Dict[str, int]]], int]:
+    """Plan buffer allocation using <=2 header opens when cold (ZERO full Index->* scans!)."""
+    tar_path = get_shards_tar_path(shard_dir)
+    if tar_path is not None:
+        items = _tar_index_records(shard_dir, max_shards=max_shards)
+        if items is None:
+            # 1 single forward pass over shards.tar to build shard_index.json if missing
+            meta_map: Dict[str, Dict[str, int]] = {}
+            with tarfile.open(tar_path, mode="r|") as tf:
+                for member in tf:
+                    if not (member.isfile() and _is_shard_member_name(member.name)):
+                        continue
+                    f_obj = tf.extractfile(member)
+                    if f_obj is None:
+                        continue
+                    hdr = read_shard_header_bytes(f_obj.read(TAR_HDR_PEEK_BYTES), member.name)
+                    meta_map[Path(member.name).name] = {
+                        "size": int(member.size),
+                        "n_clips": int(hdr.get("n_clips", 0)),
+                        "n_frames": int(hdr.get("n_frames", 250)),
+                    }
+            if not meta_map:
+                raise FileNotFoundError(f"No shard members inside {tar_path}")
+            save_shard_index(shard_dir, meta_map)
+            items = _tar_index_records(shard_dir, max_shards=max_shards)
+        assert items is not None
+        hdrs = [rec for _, rec in items]
+        total_clips = sum(int(h["n_clips"]) for h in hdrs)
+        n_frames = int(hdrs[0]["n_frames"])
+        return tar_path, [], total_clips, n_frames, hdrs, int(hdrs[0]["n_clips"])
+
+    entries = _scan_shard_entries(shard_dir, max_shards=max_shards)
+    if not entries:
+        raise FileNotFoundError(f"No shard_*{SHARD_SUFFIX}, shard_*.npz, or {SHARDS_TAR_FILENAME} found in {shard_dir}")
+    cached = load_valid_shard_index(shard_dir, entries)
+    if cached is not None:
+        total_clips = sum(int(h["n_clips"]) for h in cached)
+        return None, entries, total_clips, int(cached[0]["n_frames"]), cached, int(cached[0]["n_clips"])
+
+    # Cold path: sample ONLY first & last shard headers (<=2 opens!) — never pre-scan all 2000+ files
+    first_hdr = read_shard_header(entries[0][0])
+    last_hdr = read_shard_header(entries[-1][0]) if len(entries) > 1 else first_hdr
+    first_clips = int(first_hdr.get("n_clips", 0))
+    last_clips = int(last_hdr.get("n_clips", first_clips))
+    n_frames = int(first_hdr.get("n_frames", 250))
+    alloc_clips = first_clips * (len(entries) - 1) + last_clips
+    return None, entries, alloc_clips, n_frames, None, first_clips
+
+
+def _populate_from_tar(
+    tar_path: Path,
+    dst_bufs: Dict[str, np.ndarray],
+    hdrs: List[Dict[str, int]],
+    decode_threads: int,
+    desc: str,
+) -> int:
+    """Single-handle sequential ``r|`` TAR stream + multi-core in-memory Zstd decode into ``dst_bufs``."""
+    n_shards = len(hdrs)
+    n_threads = max(1, min(int(decode_threads), n_shards))
+    max_inflight = max(2, n_threads * TAR_INFLIGHT_FACTOR)
+    pbar = tqdm(total=n_shards, desc=desc) if (tqdm is not None and (is_slow_fuse_mount(tar_path) or n_shards > PROGRESS_BAR_MIN_ITEMS)) else None
+
+    def _decode_job(s0: int, name: str, blob: bytes) -> int:
+        d = load_compressed_shard_bytes(blob, source_name=name)
+        return _write_decoded_slice(dst_bufs, s0, d)
+
+    pending: deque = deque()
+    total_written = 0
+    cur_s0 = 0
+    seen = 0
+    try:
+        with ThreadPoolExecutor(max_workers=n_threads) as ex, tarfile.open(tar_path, mode="r|") as tf:
+            for member in tf:
+                if not (member.isfile() and _is_shard_member_name(member.name)):
+                    continue
+                if seen >= n_shards:
+                    break
+                f_obj = tf.extractfile(member)
+                if f_obj is None:
+                    continue
+                blob = f_obj.read()
+                exp_n = int(hdrs[seen]["n_clips"])
+                pending.append(ex.submit(_decode_job, cur_s0, member.name, blob))
+                cur_s0 += exp_n
+                seen += 1
+                if len(pending) >= max_inflight:
+                    total_written += pending.popleft().result()
+                    if pbar is not None:
+                        pbar.update(1)
+            while pending:
+                total_written += pending.popleft().result()
+                if pbar is not None:
+                    pbar.update(1)
+    finally:
+        if pbar is not None:
+            pbar.close()
+    return total_written
+
+
+def _populate_from_loose(
+    shard_dir: Path,
+    entries: List[Tuple[Path, int]],
+    dst_bufs: Dict[str, np.ndarray],
+    plan_info: Tuple[Optional[List[Dict[str, int]]], int, int, int],
+    desc: str,
+) -> int:
+    """Single-pass loose-shard decode: zero pre-scan, writes ``shard_index.json`` for free at end."""
+    exact_hdrs, first_clips, alloc_clips, decode_threads = plan_info
+    n_shards = len(entries)
+    slots: List[Tuple[int, int, int, Path, int]] = []
+    cur = 0
+    for idx, (p, sz) in enumerate(entries):
+        cap = int(exact_hdrs[idx]["n_clips"]) if exact_hdrs is not None else (
+            (alloc_clips - cur) if idx == n_shards - 1 else first_clips
+        )
+        slots.append((idx, cur, cap, p, sz))
+        cur += cap
+
+    def _load_one(item: Tuple[int, int, int, Path, int]) -> Tuple[int, int, str, int, int, int, Optional[Dict[str, np.ndarray]]]:
+        idx, s0, cap, p, sz = item
+        d = load_compressed_shard(p)
+        actual_n = int(d["vad"].shape[0])
+        actual_t = int(d["vad"].shape[1])
+        if actual_n <= cap and (s0 + actual_n) <= alloc_clips:
+            _write_decoded_slice(dst_bufs, s0, d)
+            return idx, s0, p.name, sz, actual_n, actual_t, None
+        return idx, s0, p.name, sz, actual_n, actual_t, d
+
+    max_w = DRIVE_FUSE_MAX_THREADS if is_slow_fuse_mount(shard_dir) else int(decode_threads)
+    n_threads = max(1, min(max_w, n_shards))
+    show_bar = tqdm is not None and (is_slow_fuse_mount(shard_dir) or n_shards > PROGRESS_BAR_MIN_ITEMS)
+
+    results: List[Tuple[int, int, str, int, int, int, Optional[Dict[str, np.ndarray]]]] = []
+    if n_threads == 1:
+        it_s = tqdm(slots, desc=desc) if show_bar else slots
+        for item in it_s:
+            results.append(_load_one(item))
+    else:
+        with ThreadPoolExecutor(max_workers=n_threads) as ex:
+            it_res = ex.map(_load_one, slots)
+            if show_bar:
+                it_res = tqdm(it_res, total=n_shards, desc=desc)
+            for r in it_res:
+                results.append(r)
+
+    results.sort(key=lambda x: x[0])
+    meta_map = {name: {"size": sz, "n_clips": n_c, "n_frames": n_f} for _, _, name, sz, n_c, n_f, _ in results}
+    if exact_hdrs is None:
+        save_shard_index(shard_dir, meta_map)
+
+    # Compact left in-place only if an unindexed middle shard had fewer clips than expected
+    write_pos = 0
+    for idx, s0, _, _, n_c, _, overflow_d in results:
+        if overflow_d is not None:
+            _write_decoded_slice(dst_bufs, write_pos, overflow_d)
+        elif write_pos != s0:
+            for k in dst_bufs:
+                dst_bufs[k][write_pos : write_pos + n_c] = dst_bufs[k][s0 : s0 + n_c]
+        write_pos += n_c
+    return write_pos
+
+
 class InMemoryShardDataset(Dataset):
     """Zero-I/O RAM-preloaded Dataset using compact int16/float16/uint8 contiguous tensors."""
 
@@ -562,61 +933,31 @@ class InMemoryShardDataset(Dataset):
         if torch is None:
             raise RuntimeError("PyTorch is required for InMemoryShardDataset")
         self.shard_dir = Path(shard_dir)
-        entries = _scan_shard_entries(self.shard_dir, max_shards=max_shards)
-        if not entries:
-            raise FileNotFoundError(f"No shard_*{SHARD_SUFFIX} or shard_*.npz found in {self.shard_dir}")
-        self.shard_paths = [p for p, _ in entries]
-
-        headers = resolve_shard_headers(self.shard_dir, entries, desc="Index")
-        total_clips = sum(int(h["n_clips"]) for h in headers)
-        n_frames = int(headers[0]["n_frames"])
+        tar_path, entries, alloc_clips, n_frames, exact_hdrs, first_clips = _plan_buffer_allocation(
+            self.shard_dir, max_shards
+        )
+        self.shard_paths = [tar_path] if tar_path is not None else [p for p, _ in entries]
         self.seq_len = n_frames
 
-        erb_all = np.empty((total_clips, n_frames, 32, 4), dtype=np.int16)
-        lf_all = np.empty((total_clips, n_frames, 48, 3), dtype=np.int16)
-        ec_all = np.empty((total_clips, n_frames, ACTIVE_BIN_COUNT), dtype=np.float16)
-        sc_all = np.empty((total_clips, n_frames, ACTIVE_BIN_COUNT), dtype=np.float16)
-        vad_all = np.empty((total_clips, n_frames), dtype=np.uint8)
-        scen_all = np.empty((total_clips,), dtype=np.uint8)
-
-        offsets: List[Tuple[int, int, Path]] = []
-        cur = 0
-        for (p, _), h in zip(entries, headers):
-            n = int(h["n_clips"])
-            offsets.append((cur, cur + n, p))
-            cur += n
-
-        def _load_into(item: Tuple[int, int, Path]) -> None:
-            s0, s1, p = item
-            d = load_compressed_shard(p)
-            erb_all[s0:s1] = d["erb_q8"]
-            lf_all[s0:s1] = d["lf_q8"]
-            ec_all[s0:s1] = _q13_to_fp16(d["e_c_q13"])
-            sc_all[s0:s1] = _q13_to_fp16(d["s_c_q13"])
-            vad_all[s0:s1] = d["vad"]
-            scen_all[s0:s1] = d["scenario"]
-
-        max_w = DRIVE_FUSE_MAX_THREADS if is_slow_fuse_mount(self.shard_dir) else int(decode_threads)
-        n_threads = max(1, min(max_w, len(offsets)))
-        show_bar = tqdm is not None and len(offsets) > PROGRESS_BAR_MIN_ITEMS
-        if n_threads == 1:
-            it_off = tqdm(offsets, desc=f"Preload->{self.shard_dir.name}") if show_bar else offsets
-            for item in it_off:
-                _load_into(item)
+        bufs: Dict[str, np.ndarray] = {
+            name: np.empty(_mmap_field_shape(name, alloc_clips, n_frames, tail), dtype=dt)
+            for name, dt, tail in _MMAP_FIELDS
+        }
+        desc = f"Preload->{self.shard_dir.name}"
+        if tar_path is not None:
+            assert exact_hdrs is not None
+            actual_clips = _populate_from_tar(tar_path, bufs, exact_hdrs, decode_threads, desc)
         else:
-            with ThreadPoolExecutor(max_workers=n_threads) as ex:
-                it_res = ex.map(_load_into, offsets)
-                if show_bar:
-                    it_res = tqdm(it_res, total=len(offsets), desc=f"Preload->{self.shard_dir.name}")
-                for _ in it_res:
-                    pass
+            actual_clips = _populate_from_loose(
+                self.shard_dir, entries, bufs, (exact_hdrs, first_clips, alloc_clips, decode_threads), desc
+            )
 
-        self.erb_q8 = torch.from_numpy(erb_all)
-        self.lf_q8 = torch.from_numpy(lf_all)
-        self.e_c = torch.from_numpy(ec_all)
-        self.s_c = torch.from_numpy(sc_all)
-        self.vad = torch.from_numpy(vad_all)
-        self.scenario = torch.from_numpy(scen_all)
+        self.erb_q8 = torch.from_numpy(bufs["erb_q8"][:actual_clips])
+        self.lf_q8 = torch.from_numpy(bufs["lf_q8"][:actual_clips])
+        self.e_c = torch.from_numpy(bufs["e_c"][:actual_clips])
+        self.s_c = torch.from_numpy(bufs["s_c"][:actual_clips])
+        self.vad = torch.from_numpy(bufs["vad"][:actual_clips])
+        self.scenario = torch.from_numpy(bufs["scenario"][:actual_clips])
 
     def to_device(self, device: torch.device) -> "InMemoryShardDataset":
         """Move compact int16/float16/uint8 dataset tensors onto ``device`` (e.g. GPU VRAM)."""
@@ -641,24 +982,7 @@ class InMemoryShardDataset(Dataset):
         }
 
 
-_MMAP_FIELDS: Tuple[Tuple[str, np.dtype, Tuple[int, ...]], ...] = (
-    ("erb_q8", np.dtype(np.int16), (32, 4)),
-    ("lf_q8", np.dtype(np.int16), (48, 3)),
-    ("e_c", np.dtype(np.float16), (ACTIVE_BIN_COUNT,)),
-    ("s_c", np.dtype(np.float16), (ACTIVE_BIN_COUNT,)),
-    ("vad", np.dtype(np.uint8), ()),
-    ("scenario", np.dtype(np.uint8), ()),
-)
-_BATCH_TENSOR_KEYS: Tuple[str, ...] = ("erb_q8", "lf_q8", "e_c", "s_c", "vad")
-
-
-def _mmap_field_shape(name: str, total_clips: int, n_frames: int, tail: Tuple[int, ...]) -> Tuple[int, ...]:
-    if name == "scenario":
-        return (total_clips,)
-    return (total_clips, n_frames) + tail
-
-
-def _is_valid_mmap_cache(mmap_dir: Path, source_map: Dict[str, int]) -> Optional[Tuple[int, int]]:
+def _is_valid_mmap_cache(mmap_dir: Path, source_sig: Dict[str, Any]) -> Optional[Tuple[int, int]]:
     meta_path = mmap_dir / MMAP_META_FILENAME
     if not meta_path.is_file():
         return None
@@ -666,7 +990,7 @@ def _is_valid_mmap_cache(mmap_dir: Path, source_map: Dict[str, int]) -> Optional
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         if int(meta.get("version", 0)) != MMAP_META_VERSION:
             return None
-        if meta.get("source_shards") != source_map:
+        if meta.get("source_shards") != source_sig:
             return None
         total_clips = int(meta["total_clips"])
         n_frames = int(meta["n_frames"])
@@ -677,7 +1001,7 @@ def _is_valid_mmap_cache(mmap_dir: Path, source_map: Dict[str, int]) -> Optional
     for name, dt, tail in _MMAP_FIELDS:
         p = mmap_dir / f"{name}.bin"
         expected = int(np.prod(_mmap_field_shape(name, total_clips, n_frames, tail))) * int(dt.itemsize)
-        if not p.is_file() or int(p.stat().st_size) != expected:
+        if not p.is_file() or int(p.stat().st_size) < expected:
             return None
     return total_clips, n_frames
 
@@ -685,66 +1009,42 @@ def _is_valid_mmap_cache(mmap_dir: Path, source_map: Dict[str, int]) -> Optional
 def _build_mmap_files(
     shard_dir: Path,
     mmap_dir: Path,
-    entries: List[Tuple[Path, int]],
+    source_sig: Dict[str, Any],
+    max_shards: Optional[int],
     decode_threads: int,
 ) -> Tuple[int, int]:
-    """Stream-decode compressed shards once into flat contiguous NVMe binary files."""
-    headers = resolve_shard_headers(shard_dir, entries, desc="Index")
-    total_clips = sum(int(h["n_clips"]) for h in headers)
-    n_frames = int(headers[0]["n_frames"])
+    """Single-pass decode from ``shards.tar`` or loose shards into flat local NVMe binary files."""
+    tar_path, entries, alloc_clips, n_frames, exact_hdrs, first_clips = _plan_buffer_allocation(shard_dir, max_shards)
     mmap_dir.mkdir(parents=True, exist_ok=True)
 
-    mm_w: Dict[str, np.memmap] = {}
+    mm_w: Dict[str, np.ndarray] = {}
     for name, dt, tail in _MMAP_FIELDS:
-        shape = _mmap_field_shape(name, total_clips, n_frames, tail)
+        shape = _mmap_field_shape(name, alloc_clips, n_frames, tail)
         mm_w[name] = np.memmap(mmap_dir / f"{name}.bin", dtype=dt, mode="w+", shape=shape)
 
-    offsets: List[Tuple[int, int, Path]] = []
-    cur = 0
-    for (p, _), h in zip(entries, headers):
-        n = int(h["n_clips"])
-        offsets.append((cur, cur + n, p))
-        cur += n
-
-    def _write_one(item: Tuple[int, int, Path]) -> None:
-        s0, s1, p = item
-        d = load_compressed_shard(p)
-        mm_w["erb_q8"][s0:s1] = d["erb_q8"]
-        mm_w["lf_q8"][s0:s1] = d["lf_q8"]
-        mm_w["e_c"][s0:s1] = _q13_to_fp16(d["e_c_q13"])
-        mm_w["s_c"][s0:s1] = _q13_to_fp16(d["s_c_q13"])
-        mm_w["vad"][s0:s1] = d["vad"]
-        mm_w["scenario"][s0:s1] = d["scenario"]
-
-    max_w = DRIVE_FUSE_MAX_THREADS if is_slow_fuse_mount(shard_dir) else int(decode_threads)
-    n_threads = max(1, min(max_w, len(offsets)))
-    show_bar = tqdm is not None and len(offsets) > PROGRESS_BAR_MIN_ITEMS
-    if n_threads == 1:
-        it_off = tqdm(offsets, desc=f"BuildMmap->{mmap_dir.name}") if show_bar else offsets
-        for item in it_off:
-            _write_one(item)
+    desc = f"BuildMmap->{mmap_dir.name}"
+    if tar_path is not None:
+        assert exact_hdrs is not None
+        actual_clips = _populate_from_tar(tar_path, mm_w, exact_hdrs, decode_threads, desc)
     else:
-        with ThreadPoolExecutor(max_workers=n_threads) as ex:
-            it_res = ex.map(_write_one, offsets)
-            if show_bar:
-                it_res = tqdm(it_res, total=len(offsets), desc=f"BuildMmap->{mmap_dir.name}")
-            for _ in it_res:
-                pass
+        actual_clips = _populate_from_loose(
+            shard_dir, entries, mm_w, (exact_hdrs, first_clips, alloc_clips, decode_threads), desc
+        )
 
     for arr in mm_w.values():
-        arr.flush()
+        arr.flush()  # type: ignore[attr-defined]
     mm_w.clear()
 
     meta = {
         "version": MMAP_META_VERSION,
-        "total_clips": total_clips,
+        "total_clips": actual_clips,
         "n_frames": n_frames,
-        "source_shards": {p.name: sz for p, sz in entries},
+        "source_shards": source_sig,
     }
     tmp_meta = mmap_dir / f"{MMAP_META_FILENAME}.{os.getpid()}.tmp"
     tmp_meta.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
     os.replace(tmp_meta, mmap_dir / MMAP_META_FILENAME)
-    return total_clips, n_frames
+    return actual_clips, n_frames
 
 
 class MmapShardDataset(Dataset):
@@ -761,15 +1061,26 @@ class MmapShardDataset(Dataset):
             raise RuntimeError("PyTorch is required for MmapShardDataset")
         self.shard_dir = Path(shard_dir)
         self.mmap_dir = Path(mmap_dir)
-        entries = _scan_shard_entries(self.shard_dir, max_shards=max_shards)
-        if not entries:
-            raise FileNotFoundError(f"No shard_*{SHARD_SUFFIX} or shard_*.npz found in {self.shard_dir}")
-        self.shard_paths = [p for p, _ in entries]
+        tar_path = get_shards_tar_path(self.shard_dir)
+        if tar_path is not None:
+            self.shard_paths = [tar_path]
+            source_sig: Dict[str, Any] = {
+                "__tar__": f"{tar_path.name}:{int(tar_path.stat().st_size)}:{max_shards if max_shards is not None else -1}"
+            }
+        else:
+            entries = _scan_shard_entries(self.shard_dir, max_shards=max_shards)
+            if not entries:
+                raise FileNotFoundError(
+                    f"No shard_*{SHARD_SUFFIX}, shard_*.npz, or {SHARDS_TAR_FILENAME} found in {self.shard_dir}"
+                )
+            self.shard_paths = [p for p, _ in entries]
+            source_sig = {p.name: sz for p, sz in entries}
 
-        source_map = {p.name: sz for p, sz in entries}
-        cached = _is_valid_mmap_cache(self.mmap_dir, source_map)
+        cached = _is_valid_mmap_cache(self.mmap_dir, source_sig)
         if cached is None:
-            total_clips, n_frames = _build_mmap_files(self.shard_dir, self.mmap_dir, entries, decode_threads)
+            total_clips, n_frames = _build_mmap_files(
+                self.shard_dir, self.mmap_dir, source_sig, max_shards, decode_threads
+            )
         else:
             total_clips, n_frames = cached
         self.seq_len = n_frames
@@ -899,7 +1210,7 @@ class ChunkedMmapBatchLoader:
 
 
 class ShardRingBatchLoader:
-    """Single-process threaded compressed shard loader: decodes every shard strictly ONCE per epoch."""
+    """Single-process threaded compressed shard loader (supports ``shards.tar`` & loose files, zero pre-scan)."""
 
     def __init__(
         self,
@@ -914,18 +1225,27 @@ class ShardRingBatchLoader:
         if torch is None:
             raise RuntimeError("PyTorch is required for ShardRingBatchLoader")
         self.shard_dir = Path(shard_dir)
-        entries = _scan_shard_entries(self.shard_dir, max_shards=max_shards)
-        if not entries:
-            raise FileNotFoundError(f"No shard_*{SHARD_SUFFIX} or shard_*.npz found in {self.shard_dir}")
-        self.shard_paths = [p for p, _ in entries]
-        headers = resolve_shard_headers(self.shard_dir, entries, desc="Index")
-        self.total_clips = sum(int(h["n_clips"]) for h in headers)
-        self.seq_len = int(headers[0]["n_frames"])
+        self.max_shards = max_shards
+        self.tar_path = get_shards_tar_path(self.shard_dir)
+        stats = estimate_shard_dataset_sizes(self.shard_dir, max_shards=max_shards)
+        if stats["num_shards"] <= 0:
+            raise FileNotFoundError(
+                f"No shard_*{SHARD_SUFFIX}, shard_*.npz, or {SHARDS_TAR_FILENAME} found in {self.shard_dir}"
+            )
+        self._entries = [] if self.tar_path is not None else _scan_shard_entries(self.shard_dir, max_shards=max_shards)
+        self.shard_paths = [self.tar_path] if self.tar_path is not None else [p for p, _ in self._entries]
+        self.total_clips = int(stats["num_clips"])
+        self.seq_len = int(stats["seq_len"])
+        self._index_exact = bool(stats.get("exact", 0))
         self.batch_size = max(1, int(batch_size))
         self.shuffle = bool(shuffle)
         self.seed = int(seed)
-        max_w = DRIVE_FUSE_MAX_THREADS if is_slow_fuse_mount(self.shard_dir) else max(1, int(decode_threads))
-        self.decode_threads = max(1, min(max_w, len(self.shard_paths)))
+        max_w = (
+            max(1, int(decode_threads))
+            if self.tar_path is not None
+            else (DRIVE_FUSE_MAX_THREADS if is_slow_fuse_mount(self.shard_dir) else max(1, int(decode_threads)))
+        )
+        self.decode_threads = max(1, min(max_w, max(1, int(stats["num_shards"]))))
         self.window_shards = max(1, int(window_shards))
         self._epoch = 0
 
@@ -933,8 +1253,7 @@ class ShardRingBatchLoader:
         return (self.total_clips + self.batch_size - 1) // self.batch_size
 
     @staticmethod
-    def _decode_shard_tensors(path: Path) -> Dict[str, torch.Tensor]:
-        d = load_compressed_shard(path)
+    def _dict_to_tensors(d: Dict[str, np.ndarray]) -> Dict[str, torch.Tensor]:
         return {
             "erb_q8": torch.from_numpy(np.ascontiguousarray(d["erb_q8"], dtype=np.int16)),
             "lf_q8": torch.from_numpy(np.ascontiguousarray(d["lf_q8"], dtype=np.int16)),
@@ -943,10 +1262,47 @@ class ShardRingBatchLoader:
             "vad": torch.from_numpy(np.ascontiguousarray(d["vad"], dtype=np.uint8)),
         }
 
+    def _iter_tar(self) -> Iterator[Dict[str, torch.Tensor]]:
+        assert self.tar_path is not None
+        carry: Optional[Dict[str, torch.Tensor]] = None
+        seen = 0
+        with ThreadPoolExecutor(max_workers=self.decode_threads) as ex, tarfile.open(self.tar_path, mode="r|") as tf:
+            futs = []
+            for member in tf:
+                if not (member.isfile() and _is_shard_member_name(member.name)):
+                    continue
+                if self.max_shards is not None and seen >= int(self.max_shards):
+                    break
+                f_obj = tf.extractfile(member)
+                if f_obj is None:
+                    continue
+                blob = f_obj.read()
+                futs.append(ex.submit(lambda b, n: self._dict_to_tensors(load_compressed_shard_bytes(b, n)), blob, member.name))
+                seen += 1
+                if len(futs) >= self.window_shards:
+                    decoded = [f.result() for f in futs]
+                    futs = []
+                    win = {k: torch.cat([s[k] for s in decoded], dim=0) for k in _BATCH_TENSOR_KEYS}
+                    batches, carry = _yield_window_batches(win, carry, self.batch_size, self.shuffle)
+                    for b in batches:
+                        yield b
+            if futs:
+                decoded = [f.result() for f in futs]
+                win = {k: torch.cat([s[k] for s in decoded], dim=0) for k in _BATCH_TENSOR_KEYS}
+                batches, carry = _yield_window_batches(win, carry, self.batch_size, self.shuffle)
+                for b in batches:
+                    yield b
+        if carry is not None:
+            yield carry
+
     def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
-        order = list(self.shard_paths)
-        rng = random.Random(self.seed + self._epoch)
         self._epoch += 1
+        if self.tar_path is not None:
+            yield from self._iter_tar()
+            return
+
+        order = list(self._entries)
+        rng = random.Random(self.seed + self._epoch - 1)
         if self.shuffle:
             rng.shuffle(order)
 
@@ -954,19 +1310,34 @@ class ShardRingBatchLoader:
         if not groups:
             return
 
+        def _dec_entry(item: Tuple[Path, int]) -> Tuple[str, int, Dict[str, torch.Tensor]]:
+            p, sz = item
+            return p.name, sz, self._dict_to_tensors(load_compressed_shard(p))
+
         carry: Optional[Dict[str, torch.Tensor]] = None
+        meta_map: Dict[str, Dict[str, int]] = {}
         with ThreadPoolExecutor(max_workers=self.decode_threads) as ex:
-            cur_futs = [ex.submit(self._decode_shard_tensors, p) for p in groups[0]]
+            cur_futs = [ex.submit(_dec_entry, item) for item in groups[0]]
             for g_idx in range(len(groups)):
-                decoded = [f.result() for f in cur_futs]
+                dec_items = [f.result() for f in cur_futs]
                 if g_idx + 1 < len(groups):
-                    cur_futs = [ex.submit(self._decode_shard_tensors, p) for p in groups[g_idx + 1]]
-                win = {k: torch.cat([s[k] for s in decoded], dim=0) for k in _BATCH_TENSOR_KEYS}
+                    cur_futs = [ex.submit(_dec_entry, item) for item in groups[g_idx + 1]]
+                if not self._index_exact:
+                    for name, sz, tens in dec_items:
+                        meta_map[name] = {
+                            "size": sz,
+                            "n_clips": int(tens["vad"].shape[0]),
+                            "n_frames": int(tens["vad"].shape[1]),
+                        }
+                win = {k: torch.cat([t[k] for _, _, t in dec_items], dim=0) for k in _BATCH_TENSOR_KEYS}
                 batches, carry = _yield_window_batches(win, carry, self.batch_size, self.shuffle)
                 for b in batches:
                     yield b
         if carry is not None:
             yield carry
+        if not self._index_exact and meta_map:
+            save_shard_index(self.shard_dir, meta_map)
+            self._index_exact = True
 
 
 class ShardWindowBatchSampler(Sampler):
@@ -1066,14 +1437,21 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=20261211)
     ap.add_argument("--stage-local", type=Path, default=None, help="Optional local SSD cache dir for raw audio/packs")
     ap.add_argument("--bench-clips", type=int, default=0, help="Run CPU throughput benchmark instead of full build")
+    ap.add_argument("--pack-tar", type=Path, default=None, help="Consolidate loose shards in this dir into shards.tar")
+    ap.add_argument("--pack-output-tar", action="store_true", help="Also pack newly built shards into shards.tar")
+    ap.add_argument("--delete-loose", action="store_true", help="Delete loose shard files after verifying shards.tar")
     args = ap.parse_args()
 
+    if args.pack_tar is not None:
+        rep = pack_shards_to_tar(args.pack_tar, delete_loose=args.delete_loose)
+        print(f"[pack-tar done] {rep}")
+        return 0
     if args.bench_clips > 0:
         rep = benchmark_cpu_throughput(args.manifest, num_clips=args.bench_clips, workers=args.workers)
         print(json.dumps(rep, indent=2))
         return 0
     if args.manifest is None or args.out_dir is None:
-        ap.error("--manifest and --out-dir are required unless --bench-clips > 0")
+        ap.error("--manifest and --out-dir are required unless --bench-clips > 0 or --pack-tar is given")
 
     manifest_use = (
         stage_manifest_audio_to_local(args.manifest, args.stage_local)
@@ -1092,6 +1470,9 @@ def main() -> int:
         seed=args.seed,
         zstd_level=args.zstd_level,
     )
+    if args.pack_output_tar:
+        tar_stats = pack_shards_to_tar(args.out_dir, delete_loose=args.delete_loose)
+        stats["tar"] = tar_stats  # type: ignore[assignment]
     print(f"[preprocess done] {stats}")
     return 0
 

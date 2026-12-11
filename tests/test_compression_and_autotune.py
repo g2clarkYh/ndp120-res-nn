@@ -32,12 +32,16 @@ from res_nn.losses import IntelligibilityLoss
 from res_nn.model import ResNNDualPathGru, _gru_scan_fp32
 from res_nn.preprocess import (
     SHARD_INDEX_FILENAME,
+    SHARDS_TAR_FILENAME,
     ChunkedMmapBatchLoader,
     InMemoryShardDataset,
     MmapShardDataset,
     ShardDataset,
     ShardRingBatchLoader,
     estimate_shard_dataset_sizes,
+    list_shard_files,
+    load_first_shard_sample,
+    pack_shards_to_tar,
     stage_manifest_audio_to_local,
     sync_shards_to_local_ssd,
 )
@@ -46,6 +50,7 @@ from res_nn.shard_codec import (
     encode_mag_q13,
     is_valid_shard_file,
     load_compressed_shard,
+    read_shard_header,
     save_compressed_shard,
 )
 from res_nn.train import _augment_batch_gpu, run_training
@@ -487,6 +492,102 @@ class TestCompressionAndAutotune(unittest.TestCase):
         self.assertEqual(l1.shape, lf.shape)
         self.assertGreaterEqual(float(e1[:, :, :, 0].min().item()), -4096.0)
         self.assertLessEqual(float(e1[:, :, :, 0].max().item()), 4095.0)
+
+    def test_cold_mmap_and_ram_single_pass_no_full_header_scan(self) -> None:
+        rng = np.random.default_rng(707)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "cold_train"
+            src_dir.mkdir()
+
+            def _write_shd(path: Path, n_clips: int) -> None:
+                erb = rng.integers(-512, 512, size=(n_clips, 12, 32, 4), dtype=np.int16)
+                lf = rng.integers(-512, 512, size=(n_clips, 12, 48, 3), dtype=np.int16)
+                e_mag = rng.uniform(0.01, 0.3, size=(n_clips, 12, 257)).astype(np.float32)
+                vad = (rng.random(size=(n_clips, 12)) > 0.5).astype(np.uint8)
+                s_mag = (e_mag * (0.8 * vad[:, :, None] + 0.05)).astype(np.float32)
+                scen = np.zeros((n_clips,), dtype=np.uint8)
+                save_compressed_shard(path, erb, lf, e_mag, s_mag, vad, scen, level=1)
+
+            # 20 loose shards (>16) with smaller tail shard -> 19*4 + 3 = 79 clips, NO shard_index.json
+            for idx in range(19):
+                _write_shd(src_dir / f"shard_{idx:05d}.shd.zst", n_clips=4)
+            _write_shd(src_dir / "shard_00019.shd.zst", n_clips=3)
+            idx_file = src_dir / SHARD_INDEX_FILENAME
+            self.assertFalse(idx_file.exists())
+
+            # 1. MmapShardDataset must read <=2 headers (NEVER 20!) and auto-write shard_index.json
+            with mock.patch("res_nn.preprocess.read_shard_header", wraps=read_shard_header) as spy_hdr:
+                ds_mm = MmapShardDataset(src_dir, root / "mmap_out", decode_threads=2)
+            self.assertLessEqual(spy_hdr.call_count, 2)
+            self.assertEqual(len(ds_mm), 79)
+            self.assertTrue(idx_file.is_file())
+
+            # 2. Repeat cold check on InMemoryShardDataset
+            idx_file.unlink()
+            with mock.patch("res_nn.preprocess.read_shard_header", wraps=read_shard_header) as spy_hdr:
+                ds_ram = InMemoryShardDataset(src_dir, decode_threads=2)
+            self.assertLessEqual(spy_hdr.call_count, 2)
+            self.assertEqual(len(ds_ram), 79)
+            self.assertTrue(idx_file.is_file())
+            self.assertTrue(torch.equal(ds_mm[78]["erb_q8"], ds_ram[78]["erb_q8"]))
+
+            # 3. Repeat cold check on ShardRingBatchLoader
+            idx_file.unlink()
+            with mock.patch("res_nn.preprocess.read_shard_header", wraps=read_shard_header) as spy_hdr:
+                ring = ShardRingBatchLoader(src_dir, batch_size=8, shuffle=False, decode_threads=2)
+                total_yielded = sum(int(b["erb_q8"].shape[0]) for b in ring)
+            self.assertLessEqual(spy_hdr.call_count, 2)
+            self.assertEqual(total_yielded, 79)
+            self.assertTrue(idx_file.is_file())
+
+    def test_shards_tar_consolidation_and_single_stream_loading(self) -> None:
+        rng = np.random.default_rng(808)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tr_dir = root / "train"
+            tr_dir.mkdir()
+            counts = (6, 6, 6, 3)
+            tag = 0
+            for s_idx, nc in enumerate(counts):
+                erb = rng.integers(-512, 512, size=(nc, 16, 32, 4), dtype=np.int16)
+                for i in range(nc):
+                    erb[i, 0, 0, 0] = np.int16(tag + i)
+                tag += nc
+                lf = rng.integers(-512, 512, size=(nc, 16, 48, 3), dtype=np.int16)
+                e_mag = rng.uniform(0.01, 0.3, size=(nc, 16, 257)).astype(np.float32)
+                vad = (rng.random(size=(nc, 16)) > 0.5).astype(np.uint8)
+                s_mag = (e_mag * (0.8 * vad[:, :, None] + 0.05)).astype(np.float32)
+                scen = np.zeros((nc,), dtype=np.uint8)
+                save_compressed_shard(tr_dir / f"shard_{s_idx:05d}.shd.zst", erb, lf, e_mag, s_mag, vad, scen, level=1)
+
+            ds_ref = InMemoryShardDataset(tr_dir, decode_threads=2)
+            stats = pack_shards_to_tar(tr_dir, delete_loose=True)
+            self.assertEqual(stats["packed"], 4)
+            self.assertEqual(stats["deleted_loose"], 4)
+            self.assertTrue((tr_dir / SHARDS_TAR_FILENAME).is_file())
+            self.assertEqual(list_shard_files(tr_dir), [])
+
+            sz_info = estimate_shard_dataset_sizes(tr_dir)
+            self.assertEqual(sz_info["num_clips"], 21)
+            self.assertEqual(sz_info["exact"], 1)
+            first_d = load_first_shard_sample(tr_dir)
+            self.assertEqual(int(first_d["erb_q8"].shape[0]), 6)
+
+            ds_tar_ram = InMemoryShardDataset(tr_dir, decode_threads=2)
+            ds_tar_mm = MmapShardDataset(tr_dir, root / "mmap_tar", decode_threads=2)
+            self.assertEqual(len(ds_tar_ram), 21)
+            self.assertEqual(len(ds_tar_mm), 21)
+            for idx in (0, 5, 6, 17, 18, 20):
+                for k in ("erb_q8", "lf_q8", "e_c", "s_c", "vad"):
+                    self.assertTrue(torch.equal(ds_ref[idx][k], ds_tar_ram[idx][k]))
+                    self.assertTrue(torch.equal(ds_ref[idx][k], ds_tar_mm[idx][k]))
+
+            ring = ShardRingBatchLoader(tr_dir, batch_size=5, shuffle=True, seed=3, decode_threads=2, window_shards=2)
+            seen = []
+            for batch in ring:
+                seen.extend(int(v) for v in batch["erb_q8"][:, 0, 0, 0].tolist())
+            self.assertEqual(sorted(seen), list(range(21)))
 
 
 if __name__ == "__main__":

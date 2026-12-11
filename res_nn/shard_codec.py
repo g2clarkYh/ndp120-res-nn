@@ -14,6 +14,7 @@ Binary container format (``.shd.zst``):
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -203,22 +204,42 @@ def is_valid_shard_file(path: Path | str) -> bool:
         return False
 
 
-def load_compressed_shard(path: Path | str) -> Dict[str, np.ndarray]:
-    """Load either ``.shd.zst`` or legacy ``.npz`` shard into compact integer arrays.
+def read_shard_header_bytes(blob: bytes, source_name: str = "<bytes>") -> Dict[str, object]:
+    """Parse shard header directly from in-memory bytes (supports ``.shd.zst`` and ``.npz``)."""
+    if len(blob) >= 12 and blob[:8] == SHARD_MAGIC:
+        hdr_len = struct.unpack("<I", blob[8:12])[0]
+        return json.loads(blob[12 : 12 + hdr_len].decode("utf-8"))
+    with np.load(io.BytesIO(blob)) as d:
+        return {
+            "version": 0,
+            "codec": "npz",
+            "n_clips": int(d["vad"].shape[0]),
+            "n_frames": int(d["vad"].shape[1]),
+        }
 
-    Returns dict with keys:
-      ``erb_q8 (int16)``, ``lf_q8 (int16)``, ``e_c_q13 (uint16)``, ``s_c_q13 (uint16)``,
-      ``vad (uint8)``, ``scenario (uint8)``.
-    """
-    p = Path(path)
-    if p.suffix.lower() == ".npz":
-        with np.load(p) as d:
-            erb_q8 = np.asarray(d["erb_q8"], dtype=np.int16)
-            lf_q8 = np.asarray(d["lf_q8"], dtype=np.int16)
-            e_c_q13 = np.asarray(d["e_c_q13"], dtype=np.uint16) if "e_c_q13" in d.files else encode_mag_q13(d["e_mag"])
-            s_c_q13 = np.asarray(d["s_c_q13"], dtype=np.uint16) if "s_c_q13" in d.files else encode_mag_q13(d["s_mag"])
-            vad = np.asarray(d["vad"], dtype=np.uint8)
-            scen = np.asarray(d["scenario"], dtype=np.uint8)
+
+def load_compressed_shard_bytes(blob: bytes, source_name: str = "<bytes>") -> Dict[str, np.ndarray]:
+    """Decode ``.shd.zst`` or legacy ``.npz`` directly from in-memory bytes."""
+    if len(blob) >= 12 and blob[:8] == SHARD_MAGIC:
+        hdr_len = struct.unpack("<I", blob[8:12])[0]
+        hdr_end = 12 + hdr_len
+        hdr = json.loads(blob[12:hdr_end].decode("utf-8"))
+        raw = _decompress_bytes(str(hdr["codec"]), blob[hdr_end:])
+        offsets = hdr["offsets"]
+        shapes = hdr["shapes"]
+        n_frames = int(hdr["n_frames"])
+
+        def _slice(key: str) -> bytes:
+            off, ln = offsets[key]
+            return raw[off : off + ln]
+
+        erb_q8 = _delta_byteshuffle_dec_16(_slice("erb_q8"), tuple(shapes["erb_q8"]), np.dtype(np.int16))
+        lf_q8 = _delta_byteshuffle_dec_16(_slice("lf_q8"), tuple(shapes["lf_q8"]), np.dtype(np.int16))
+        e_c_q13 = _delta_byteshuffle_dec_16(_slice("e_c_q13"), tuple(shapes["e_c_q13"]), np.dtype(np.uint16))
+        s_c_q13 = _delta_byteshuffle_dec_16(_slice("s_c_q13"), tuple(shapes["s_c_q13"]), np.dtype(np.uint16))
+        vad_bits = np.frombuffer(_slice("vad_bits"), dtype=np.uint8).reshape(tuple(shapes["vad_bits"]))
+        vad = np.unpackbits(vad_bits, axis=-1)[:, :n_frames].copy()
+        scen = np.frombuffer(_slice("scenario"), dtype=np.uint8).reshape(tuple(shapes["scenario"])).copy()
         return {
             "erb_q8": erb_q8,
             "lf_q8": lf_q8,
@@ -228,35 +249,23 @@ def load_compressed_shard(path: Path | str) -> Dict[str, np.ndarray]:
             "scenario": scen,
         }
 
-    with open(p, "rb") as f:
-        magic = f.read(8)
-        if magic != SHARD_MAGIC:
-            raise ValueError(f"Invalid shard magic in {p}: {magic!r}")
-        hdr_len = struct.unpack("<I", f.read(4))[0]
-        hdr = json.loads(f.read(hdr_len).decode("utf-8"))
-        comp_blob = f.read()
+    with np.load(io.BytesIO(blob)) as d:
+        return {
+            "erb_q8": np.asarray(d["erb_q8"], dtype=np.int16),
+            "lf_q8": np.asarray(d["lf_q8"], dtype=np.int16),
+            "e_c_q13": np.asarray(d["e_c_q13"], dtype=np.uint16) if "e_c_q13" in d.files else encode_mag_q13(d["e_mag"]),
+            "s_c_q13": np.asarray(d["s_c_q13"], dtype=np.uint16) if "s_c_q13" in d.files else encode_mag_q13(d["s_mag"]),
+            "vad": np.asarray(d["vad"], dtype=np.uint8),
+            "scenario": np.asarray(d["scenario"], dtype=np.uint8),
+        }
 
-    raw = _decompress_bytes(str(hdr["codec"]), comp_blob)
-    offsets = hdr["offsets"]
-    shapes = hdr["shapes"]
-    n_frames = int(hdr["n_frames"])
 
-    def _slice(key: str) -> bytes:
-        off, ln = offsets[key]
-        return raw[off : off + ln]
+def load_compressed_shard(path: Path | str) -> Dict[str, np.ndarray]:
+    """Load either ``.shd.zst`` or legacy ``.npz`` shard into compact integer arrays.
 
-    erb_q8 = _delta_byteshuffle_dec_16(_slice("erb_q8"), tuple(shapes["erb_q8"]), np.dtype(np.int16))
-    lf_q8 = _delta_byteshuffle_dec_16(_slice("lf_q8"), tuple(shapes["lf_q8"]), np.dtype(np.int16))
-    e_c_q13 = _delta_byteshuffle_dec_16(_slice("e_c_q13"), tuple(shapes["e_c_q13"]), np.dtype(np.uint16))
-    s_c_q13 = _delta_byteshuffle_dec_16(_slice("s_c_q13"), tuple(shapes["s_c_q13"]), np.dtype(np.uint16))
-    vad_bits = np.frombuffer(_slice("vad_bits"), dtype=np.uint8).reshape(tuple(shapes["vad_bits"]))
-    vad = np.unpackbits(vad_bits, axis=-1)[:, :n_frames].copy()
-    scen = np.frombuffer(_slice("scenario"), dtype=np.uint8).reshape(tuple(shapes["scenario"])).copy()
-    return {
-        "erb_q8": erb_q8,
-        "lf_q8": lf_q8,
-        "e_c_q13": e_c_q13,
-        "s_c_q13": s_c_q13,
-        "vad": vad,
-        "scenario": scen,
-    }
+    Returns dict with keys:
+      ``erb_q8 (int16)``, ``lf_q8 (int16)``, ``e_c_q13 (uint16)``, ``s_c_q13 (uint16)``,
+      ``vad (uint8)``, ``scenario (uint8)``.
+    """
+    p = Path(path)
+    return load_compressed_shard_bytes(p.read_bytes(), source_name=str(p))

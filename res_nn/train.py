@@ -406,8 +406,13 @@ def _run_epoch(
 
     it = tqdm(loader, desc=desc, leave=False) if (tqdm is not None and len(loader) > 2) else loader
     grad_ctx = torch.enable_grad() if is_train else torch.no_grad()
+    data_s = 0.0
+    step_s = 0.0
+    t_wait = time.perf_counter()
     with grad_ctx:
         for batch in it:
+            t_step = time.perf_counter()
+            data_s += t_step - t_wait
             erb_q8 = _to_device_f32(batch["erb_q8"], device)
             lf_q8 = _to_device_f32(batch["lf_q8"], device)
             e_c = _to_device_f32(batch["e_c"], device)
@@ -448,9 +453,14 @@ def _run_epoch(
             for k in METRIC_KEYS:
                 totals_t[k] += parts[k]  # type: ignore[operator]
             steps += 1
+            t_wait = time.perf_counter()
+            step_s += t_wait - t_step
 
     denom = float(max(1, steps))
-    return {k: float(totals_t[k].item()) / denom for k in METRIC_KEYS}
+    res = {k: float(totals_t[k].item()) / denom for k in METRIC_KEYS}
+    res["data_s"] = round(data_s, 2)
+    res["step_s"] = round(step_s, 2)
+    return res
 
 
 def _atomic_torch_save(payload: Dict[str, Any], path: Path) -> None:
@@ -808,7 +818,8 @@ def run_training(
             history.append(rec)
             print(
                 f"[FP32 ep {ep+1:02d}/{tcfg.fp32_epochs}] train={tr['total']:.4f} val={va['total']:.4f} "
-                f"sp_ret={va['sp_ret']:.3f} ns_supp={va['ns_supp_db']:.1f}dB ({rec['sec']}s)",
+                f"sp_ret={va['sp_ret']:.3f} ns_supp={va['ns_supp_db']:.1f}dB "
+                f"({rec['sec']}s | data={tr['data_s']:.1f}s step={tr['step_s']:.1f}s)",
                 flush=True,
             )
             if va["total"] < best_fp32_val:
@@ -889,7 +900,8 @@ def run_training(
             history.append(rec)
             print(
                 f"[QAT  ep {ep+1:02d}/{tcfg.qat_epochs}] train={tr['total']:.4f} val={va['total']:.4f} "
-                f"sp_ret={va['sp_ret']:.3f} ns_supp={va['ns_supp_db']:.1f}dB ({rec['sec']}s)",
+                f"sp_ret={va['sp_ret']:.3f} ns_supp={va['ns_supp_db']:.1f}dB "
+                f"({rec['sec']}s | data={tr['data_s']:.1f}s step={tr['step_s']:.1f}s)",
                 flush=True,
             )
             if va["total"] < best_qat_val:
