@@ -11,7 +11,7 @@ from scipy.signal import butter, fftconvolve, lfilter
 
 from .audio_io import fit_length, read_audio
 from .config import AudioDSPConfig, SynthConfig
-from .dsp_frontend import CausalHPF, StreamingSTFT
+from .dsp_frontend import _batch_stft_rfft, highpass_coeffs
 
 SCENARIO_DOUBLE_TALK = 0
 SCENARIO_FAR_ONLY = 1
@@ -196,25 +196,30 @@ def _compute_target_spec_and_vad(
     target_pcm: np.ndarray,
     dsp_cfg: AudioDSPConfig,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Pass clean 40ms early-reflection DS target through exact 80 Hz HPF + 512/256 STFT."""
-    hpf = CausalHPF(dsp_cfg.highpass_hz, float(dsp_cfg.sample_rate), num_channels=1)
-    stft = StreamingSTFT(dsp_cfg.sample_rate, dsp_cfg.fft_size, dsp_cfg.hop_size, num_mics=1)
+    """Pass clean 40ms early-reflection DS target through exact 80 Hz HPF + 512/256 batched STFT."""
     hop = dsp_cfg.hop_size
+    nfft = dsp_cfg.fft_size
     n_samples = len(target_pcm)
     n_chunks = (n_samples + hop - 1) // hop
     pad = np.zeros(n_chunks * hop, dtype=np.float64)
     pad[:n_samples] = target_pcm
 
-    mags = np.zeros((n_chunks, dsp_cfg.num_freqs), dtype=np.float32)
-    frame_energy = np.zeros(n_chunks, dtype=np.float64)
-    for c in range(n_chunks):
-        hp = hpf.process(pad[c * hop : (c + 1) * hop])
-        spec = stft.analyze(hp)[:, 0]
-        spec[0] = 0.0
-        spec[1] = 0.0
-        spec[-1] = 0.0
-        mags[c] = np.abs(spec).astype(np.float32)
-        frame_energy[c] = float(np.mean(hp * hp))
+    if dsp_cfg.highpass_hz > 0.0:
+        b, a = highpass_coeffs(dsp_cfg.highpass_hz, float(dsp_cfg.sample_rate))
+        hp_all = lfilter(b, a, pad)
+    else:
+        hp_all = pad
+
+    idx = np.arange(nfft, dtype=np.float64)
+    win = np.sqrt(0.5 * (1.0 - np.cos((2.0 * np.pi * idx) / float(nfft))))
+    specs = _batch_stft_rfft(hp_all, win, hop, nfft)  # (n_chunks, 257)
+    specs[:, 0] = 0.0
+    specs[:, 1] = 0.0
+    specs[:, -1] = 0.0
+    mags = np.abs(specs).astype(np.float32)
+
+    frames_hp = hp_all.reshape(n_chunks, hop)
+    frame_energy = np.mean(frames_hp * frames_hp, axis=1)
 
     p95 = float(np.percentile(frame_energy, 95)) if n_chunks > 0 else 0.0
     abs_floor = 10.0 ** (-45.0 / 10.0)

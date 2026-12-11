@@ -78,6 +78,21 @@ def _gru_scan_fp32(
 
 
 @torch.jit.script
+def _jit_lut_q15_from_q11(x_q11_f: torch.Tensor, lut_q15: torch.Tensor, is_sigmoid: bool) -> torch.Tensor:
+    """Fast LUT taking integer-scaled Q11 float tensor -> integer-scaled Q15 float tensor with STE."""
+    x_scaled = x_q11_f / 2048.0
+    smooth_q15 = (torch.sigmoid(x_scaled) if is_sigmoid else torch.tanh(x_scaled)) * 32768.0
+    x_q11 = torch.clamp(torch.round(x_q11_f.detach()), -16384.0, 16384.0).to(torch.int64)
+    u = x_q11 + 16384
+    idx = torch.clamp(torch.div(u, 512, rounding_mode="floor"), 0, 63)
+    frac = u - idx * 512
+    y0 = lut_q15[idx].to(torch.int64)
+    y1 = lut_q15[idx + 1].to(torch.int64)
+    y_q15 = (y0 + torch.div((y1 - y0) * frac + 256, 512, rounding_mode="floor")).to(x_q11_f.dtype)
+    return smooth_q15 + (y_q15 - smooth_q15).detach()
+
+
+@torch.jit.script
 def _gru_scan_qat(
     gx_seq: torch.Tensor,
     w_hh_int: torch.Tensor,
@@ -89,12 +104,13 @@ def _gru_scan_qat(
     tanh_lut: torch.Tensor,
     exact_int: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Fused C++ HiFi3-bit-exact QAT GRU recurrence over time (T, N, 3*H) -> (T, N, H), (N, H)."""
+    """Fused C++ HiFi3-bit-exact QAT GRU recurrence in native Q11/Q15 integer-scaled units."""
     T = gx_seq.shape[0]
-    h = h0
+    hdim = h0.shape[-1]
+    gx_q11_seq = _jit_ste_round(gx_seq * 2048.0)
+    h_int = _jit_ste_clamp(_jit_ste_round(h0 * 32768.0), -32768.0, 32767.0)
     hs: List[torch.Tensor] = []
     for t in range(T):
-        h_int = _jit_ste_clamp(_jit_ste_round(h * 32768.0), -32768.0, 32767.0)
         dot_h = F.linear(h_int, w_hh_int, None)
         if exact_int:
             gh_smooth = torch.clamp((dot_h + half) / shift_div + b_hh_int, -32768.0, 32767.0)
@@ -103,39 +119,33 @@ def _gru_scan_qat(
                 torch.floor((dot_exact + half) / shift_div) + b_hh_int.detach().to(torch.float64),
                 -32768.0,
                 32767.0,
-            ).to(h.dtype)
+            ).to(h_int.dtype)
             gh_int = gh_smooth + (gh_exact - gh_smooth).detach()
         else:
             gh_int = _jit_ste_clamp(_jit_ste_floor((dot_h + half) / shift_div) + b_hh_int, -32768.0, 32767.0)
-        gh = gh_int / 2048.0
 
-        zx, rx, nx = gx_seq[t].chunk(3, dim=-1)
-        zh, rh, nh = gh.chunk(3, dim=-1)
+        gx_t = gx_q11_seq[t]
+        # Fuse z and r gates into a single (N, 2*H) LUT call (cuts LUT kernel launches in half)
+        zr_pre_q11 = _jit_ste_clamp(gx_t[:, : 2 * hdim] + gh_int[:, : 2 * hdim], -32768.0, 32767.0)
+        zr_q15 = _jit_lut_q15_from_q11(zr_pre_q11, sig_lut, True)
+        z_q15, r_q15 = zr_q15.chunk(2, dim=-1)
 
-        z_pre = _jit_ste_clamp(_jit_ste_round((zx + zh) * 2048.0), -32768.0, 32767.0) / 2048.0
-        r_pre = _jit_ste_clamp(_jit_ste_round((rx + rh) * 2048.0), -32768.0, 32767.0) / 2048.0
-
-        z = _jit_lut_q15(z_pre, sig_lut, True)
-        r = _jit_lut_q15(r_pre, sig_lut, True)
-
-        r_q15 = _jit_ste_round(r * 32768.0)
-        nh_q11 = _jit_ste_round(nh * 2048.0)
+        nx_q11 = gx_t[:, 2 * hdim :]
+        nh_q11 = gh_int[:, 2 * hdim :]
         if exact_int:
             rh_smooth = (r_q15 * nh_q11 + 16384.0) / 32768.0
             rh_exact = torch.div(
                 r_q15.detach().to(torch.int64) * nh_q11.detach().to(torch.int64) + 16384,
                 32768,
                 rounding_mode="floor",
-            ).to(h.dtype)
+            ).to(h_int.dtype)
             rh_q11 = rh_smooth + (rh_exact - rh_smooth).detach()
         else:
             rh_q11 = _jit_ste_floor((r_q15 * nh_q11 + 16384.0) / 32768.0)
-        nx_q11 = _jit_ste_round(nx * 2048.0)
-        n_pre = _jit_ste_clamp(nx_q11 + rh_q11, -32768.0, 32767.0) / 2048.0
-        n = _jit_lut_q15(n_pre, tanh_lut, False)
 
-        z_q15 = _jit_ste_round(z * 32768.0)
-        n_q15 = _jit_ste_round(n * 32768.0)
+        n_pre_q11 = _jit_ste_clamp(nx_q11 + rh_q11, -32768.0, 32767.0)
+        n_q15 = _jit_lut_q15_from_q11(n_pre_q11, tanh_lut, False)
+
         if exact_int:
             hn_smooth = torch.clamp(n_q15 + (z_q15 * (h_int - n_q15) + 16384.0) / 32768.0, -32768.0, 32767.0)
             n_i64 = n_q15.detach().to(torch.int64)
@@ -145,17 +155,16 @@ def _gru_scan_qat(
                 n_i64 + torch.div(z_i64 * (h_i64 - n_i64) + 16384, 32768, rounding_mode="floor"),
                 -32768,
                 32767,
-            ).to(h.dtype)
-            h_new_q15 = hn_smooth + (hn_exact - hn_smooth).detach()
+            ).to(h_int.dtype)
+            h_int = hn_smooth + (hn_exact - hn_smooth).detach()
         else:
-            h_new_q15 = _jit_ste_clamp(
+            h_int = _jit_ste_clamp(
                 n_q15 + _jit_ste_floor((z_q15 * (h_int - n_q15) + 16384.0) / 32768.0),
                 -32768.0,
                 32767.0,
             )
-        h = h_new_q15 / 32768.0
-        hs.append(h)
-    return torch.stack(hs, dim=0), h
+        hs.append(h_int)
+    return torch.stack(hs, dim=0) / 32768.0, h_int / 32768.0
 
 
 @torch.jit.script

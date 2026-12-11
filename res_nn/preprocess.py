@@ -127,11 +127,17 @@ def _generate_one_shard(
         bypass_aec = aec_roll < (0.5 * synth_cfg.prob_aec_mismatch)
         use_short_aec = (not bypass_aec) and (aec_roll < synth_cfg.prob_aec_mismatch) and (not use_single_mic)
         if use_single_mic:
-            fe = fe_1mic.process_clip(clip.far, clip.mic_2ch[:, :1], compensate_latency=True, bypass_aec=bypass_aec)
+            fe = fe_1mic.process_clip(
+                clip.far, clip.mic_2ch[:, :1], compensate_latency=True, bypass_aec=bypass_aec, synthesize_pcm=False
+            )
         elif use_short_aec:
-            fe = fe_short_2mic.process_clip(clip.far, clip.mic_2ch, compensate_latency=True, bypass_aec=False)
+            fe = fe_short_2mic.process_clip(
+                clip.far, clip.mic_2ch, compensate_latency=True, bypass_aec=False, synthesize_pcm=False
+            )
         else:
-            fe = fe_2mic.process_clip(clip.far, clip.mic_2ch, compensate_latency=True, bypass_aec=bypass_aec)
+            fe = fe_2mic.process_clip(
+                clip.far, clip.mic_2ch, compensate_latency=True, bypass_aec=bypass_aec, synthesize_pcm=False
+            )
         erb_arr[i] = fe.erb_q8[:n_frames]
         lf_arr[i] = fe.lf_q8[:n_frames]
         e_mag_arr[i] = np.abs(fe.e_sp[:n_frames]).astype(np.float32)

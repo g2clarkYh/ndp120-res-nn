@@ -40,7 +40,8 @@ class IntelligibilityLoss(nn.Module):
         vad: torch.Tensor,
         *,
         compressed_inputs: bool = False,
-    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        return_tensors: bool = False,
+    ) -> Tuple[torch.Tensor, Dict[str, object]]:
         """Compute loss from either pre-compressed ``(B, T, 254) |X|^0.3`` or raw ``(B, T, 257) |X|``."""
         eps = 1.0e-7
         p = float(self.tcfg.compress_exp)
@@ -88,11 +89,24 @@ class IntelligibilityLoss(nn.Module):
         with torch.no_grad():
             sp_mask = (vad > 0.5).to(g_act.dtype).unsqueeze(-1)
             ns_mask = 1.0 - sp_mask
-            sp_den = torch.sum(sp_mask) * g_act.shape[-1]
-            ns_den = torch.sum(ns_mask) * g_act.shape[-1]
-            sp_ret = float((torch.sum(sp_mask * g_act) / sp_den).item()) if float(sp_den.item()) > 0.0 else 0.0
-            ns_gain = float((torch.sum(ns_mask * g_act) / ns_den).item()) if float(ns_den.item()) > 0.0 else 0.0
-            ns_supp_db = float(-20.0 * torch.log10(torch.tensor(ns_gain + 1.0e-5)).item()) if float(ns_den.item()) > 0.0 else 0.0
+            sp_den = torch.sum(sp_mask) * float(g_act.shape[-1])
+            ns_den = torch.sum(ns_mask) * float(g_act.shape[-1])
+            zero = torch.zeros((), device=g_act.device, dtype=g_act.dtype)
+            sp_ret_t = torch.where(sp_den > 0.0, torch.sum(sp_mask * g_act) / sp_den.clamp_min(1.0), zero)
+            ns_gain_t = torch.where(ns_den > 0.0, torch.sum(ns_mask * g_act) / ns_den.clamp_min(1.0), zero)
+            ns_supp_db_t = torch.where(ns_den > 0.0, -20.0 * torch.log10(ns_gain_t + 1.0e-5), zero)
+
+        if return_tensors:
+            parts: Dict[str, object] = {
+                "total": total.detach(),
+                "mag": loss_mag.detach(),
+                "lf": loss_lf.detach(),
+                "mod": loss_mod.detach(),
+                "vad": loss_vad.detach(),
+                "sp_ret": sp_ret_t.detach(),
+                "ns_supp_db": ns_supp_db_t.detach(),
+            }
+            return total, parts
 
         parts = {
             "total": float(total.detach().item()),
@@ -100,7 +114,7 @@ class IntelligibilityLoss(nn.Module):
             "lf": float(loss_lf.detach().item()),
             "mod": float(loss_mod.detach().item()),
             "vad": float(loss_vad.detach().item()),
-            "sp_ret": sp_ret,
-            "ns_supp_db": ns_supp_db,
+            "sp_ret": float(sp_ret_t.item()),
+            "ns_supp_db": float(ns_supp_db_t.item()),
         }
         return total, parts

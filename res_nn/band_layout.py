@@ -32,7 +32,8 @@ class ErbBandLayout:
     center_bins: np.ndarray        # (B,) int32, strictly increasing in [2, 254]
     pool_lo: np.ndarray            # (B,) int32, inclusive bin start
     pool_hi: np.ndarray            # (B,) int32, exclusive bin end
-    pool_w_q15: np.ndarray         # (B, 256) int16, each row sums to 32768
+    pool_w_q15: np.ndarray         # (B, 256) int16, each row sums to 32767
+    pool_w_q15_i64_t: np.ndarray   # (256, B) int64 C-contiguous transpose for fast integer matmul
     pool_w_f32: np.ndarray         # (B, 256) float32
     interp_idx0: np.ndarray        # (257,) int32, lower band index in [0, B-2]
     interp_w0_q15: np.ndarray      # (257,) int16, weight on idx0; weight on idx0+1 is (32767 - w0) for k in 2..255
@@ -43,16 +44,13 @@ class ErbBandLayout:
     def pool_power_q18(self, power_q18: np.ndarray) -> np.ndarray:
         """Pool uint32/int64 Q18 bin powers (..., 256) -> (..., B) uint32 Q18 using Q15 weights."""
         p = np.asarray(power_q18, dtype=np.int64)[..., : self.fft_size // 2]
-        w = self.pool_w_q15.astype(np.int64)
-        # (..., 256) @ (256, B) >> 15
-        pooled = (p @ w.T + (1 << 14)) >> 15
+        pooled = (p @ self.pool_w_q15_i64_t + (1 << 14)) >> 15
         return np.clip(pooled, 0, 0x7FFFFFFF).astype(np.uint32)
 
     def pool_q15(self, vals_q15: np.ndarray) -> np.ndarray:
         """Pool Q15 per-bin values (..., 256) -> (..., B) int16 Q15."""
         v = np.asarray(vals_q15, dtype=np.int64)[..., : self.fft_size // 2]
-        w = self.pool_w_q15.astype(np.int64)
-        pooled = (v @ w.T + (1 << 14)) >> 15
+        pooled = (v @ self.pool_w_q15_i64_t + (1 << 14)) >> 15
         return np.clip(pooled, -32768, 32767).astype(np.int16)
 
     def interpolate_gain_q15(self, band_gain_q15: np.ndarray) -> np.ndarray:
@@ -164,6 +162,7 @@ def build_erb_layout(
         interp_mat_q15[k, idx0] = np.int16(w0)
         interp_mat_q15[k, idx0 + 1] = np.int16(Q15_ONE - w0)
 
+    pool_w_q15_i64_t = np.ascontiguousarray(pool_w_q15.astype(np.int64).T)
     pool_w_f32 = (pool_w_q15.astype(np.float32) / float(Q15_UNIT)).astype(np.float32)
     interp_mat_f32 = (interp_mat_q15.astype(np.float32) / float(Q15_ONE)).astype(np.float32)
 
@@ -176,6 +175,7 @@ def build_erb_layout(
         pool_lo=pool_lo,
         pool_hi=pool_hi,
         pool_w_q15=pool_w_q15,
+        pool_w_q15_i64_t=pool_w_q15_i64_t,
         pool_w_f32=pool_w_f32,
         interp_idx0=interp_idx0,
         interp_w0_q15=interp_w0_q15,

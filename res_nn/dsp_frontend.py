@@ -70,6 +70,44 @@ def _cpow(z: np.ndarray) -> np.ndarray:
     return (z.real * z.real + z.imag * z.imag).astype(REAL_DTYPE)
 
 
+def _ema_1d_c(x: np.ndarray, alpha: float) -> np.ndarray:
+    """Exact compiled-C causal EMA along axis=0: y[0]=x[0], y[t]=a*y[t-1]+(1-a)*x[t]."""
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.shape[0] <= 1:
+        return arr.copy()
+    out = np.empty_like(arr, dtype=np.float64)
+    out[0] = arr[0]
+    b = np.array([1.0 - float(alpha)], dtype=np.float64)
+    a = np.array([1.0, -float(alpha)], dtype=np.float64)
+    zi = arr[0:1] * float(alpha)
+    out[1:], _ = lfilter(b, a, arr[1:], axis=0, zi=zi)
+    return out
+
+
+def _batch_stft_rfft(signal: np.ndarray, window: np.ndarray, hop: int, nfft: int) -> np.ndarray:
+    """Exact batched 50%-overlap causal STFT matching StreamingSTFT.analyze frame-by-frame."""
+    arr = np.asarray(signal, dtype=np.float64)
+    was_1d = arr.ndim == 1
+    if was_1d:
+        arr = arr[:, None]
+    n_samples, n_ch = arr.shape
+    n_frames = n_samples // hop
+    if n_frames <= 0:
+        out = np.zeros((0, nfft // 2 + 1, n_ch), dtype=np.complex128)
+        return out[:, :, 0] if was_1d else out
+    # Prepend hop zeros so frame 0 sees [zeros(hop), arr[0:hop]], matching StreamingSTFT._in_buf init
+    padded = np.zeros((n_frames * hop + (nfft - hop), n_ch), dtype=np.float64)
+    padded[nfft - hop : nfft - hop + n_frames * hop] = arr[: n_frames * hop]
+    s0, s1 = padded.strides
+    frames = np.lib.stride_tricks.as_strided(
+        padded,
+        shape=(n_frames, nfft, n_ch),
+        strides=(hop * s0, s0, s1),
+    )
+    spec = np.fft.rfft(frames * window[None, :, None], axis=1)
+    return spec[:, :, 0] if was_1d else spec
+
+
 def log2_u32_q8(val_u32: np.ndarray, q_frac_bits: int = 18) -> np.ndarray:
     """Exact Xtensa XT_NSAU-compatible integer log2 approximation in Q8 (1 LSB = 1/256 log2 unit).
 
@@ -637,7 +675,11 @@ class MultiChannelKalmanLinearAEC:
         self.coh_alpha = float(math.exp(-float(self.hop) / (self.fs * 0.5)))
         self.epc_coh_alpha = float(math.exp(-float(self.hop) / (self.fs * 0.16)))
         self.epc_null_bias = NULL_DOF_FACTOR * (1.0 - self.epc_coh_alpha) / (1.0 + self.epc_coh_alpha)
+        self._inv_one_minus_g0 = REAL_DTYPE(1.0 / (1.0 - self.epc_null_bias))
         self.erb_lo, self.erb_hi, self.erb_width = _erb_bounds(self.num_bins, self.nfft, self.fs)
+        self._inv_erb_width = (1.0 / self.erb_width).astype(REAL_DTYPE)
+        self._cs_buf = np.zeros((self.num_mics, self.num_bins + 1), dtype=np.float64)
+        self._cs_1d = np.zeros(self.num_bins + 1, dtype=np.float64)
 
         self.xt = np.zeros((self.L, self.num_bins), dtype=COMPLEX_DTYPE)
         self.xt_pow = np.zeros((self.L, self.num_bins), dtype=REAL_DTYPE)
@@ -684,85 +726,102 @@ class MultiChannelKalmanLinearAEC:
         self._jump_hold = 1
 
     def _erb_sum_mch(self, v: np.ndarray) -> np.ndarray:
-        cs = np.concatenate((np.zeros(v.shape[:-1] + (1,), dtype=np.float64), np.cumsum(v, axis=-1, dtype=np.float64)), axis=-1)
-        return cs[..., self.erb_hi] - cs[..., self.erb_lo]
+        if v.ndim == 1:
+            self._cs_1d[0] = 0.0
+            np.cumsum(v, axis=-1, dtype=np.float64, out=self._cs_1d[1:])
+            return (self._cs_1d[self.erb_hi] - self._cs_1d[self.erb_lo]).astype(REAL_DTYPE)
+        self._cs_buf[:, 0] = 0.0
+        np.cumsum(v, axis=-1, dtype=np.float64, out=self._cs_buf[:, 1:])
+        return (self._cs_buf[:, self.erb_hi] - self._cs_buf[:, self.erb_lo]).astype(REAL_DTYPE)
 
     def _erb_mean_mch(self, v: np.ndarray) -> np.ndarray:
-        return (self._erb_sum_mch(v) / self.erb_width).astype(REAL_DTYPE)
+        return (self._erb_sum_mch(v) * self._inv_erb_width).astype(REAL_DTYPE)
 
-    def step(self, X_far_f: np.ndarray, D_mic_fm: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _step_core(self, X_far_f: np.ndarray, D_mic_fm: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         xt = np.asarray(X_far_f, dtype=COMPLEX_DTYPE)
         dt = np.asarray(D_mic_fm, dtype=COMPLEX_DTYPE).T  # (M, F)
 
         self.frame += 1
-        self.head = (self.head - 1) % self.L
-        self.xt[self.head] = xt
-        self.xt_pow[self.head] = _cpow(xt)
+        # In-place L1-cache lag shift (eliminates ring fancy-index copy every frame)
+        if self.L > 1:
+            self.xt[1:] = self.xt[:-1]
+            self.xt_pow[1:] = self.xt_pow[:-1]
+        self.xt[0] = xt
+        xp = _cpow(xt)
+        self.xt_pow[0] = xp
 
-        lag_idxs = (self.head + np.arange(self.L)) % self.L
-        xt_lags = self.xt[lag_idxs]
-        xt_pow_lags = self.xt_pow[lag_idxs]
+        xt_lags = self.xt
+        xt_pow_lags = self.xt_pow
 
-        echo_hat = np.sum(self.h * xt_lags[None, :, :], axis=1).astype(COMPLEX_DTYPE)
-        e_prior = (dt - echo_hat).astype(COMPLEX_DTYPE)
+        echo_hat = np.sum(self.h * xt_lags[None, :, :], axis=1)
+        e_prior = dt - echo_hat
         ep = _cpow(e_prior)
 
-        ac = self.coh_alpha
-        self.cdx = (ac * self.cdx + (1.0 - ac) * (dt * np.conj(xt)[None, :])).astype(COMPLEX_DTYPE)
-        self.pd = (ac * self.pd + (1.0 - ac) * _cpow(dt)).astype(REAL_DTYPE)
-        self.px_slow = (ac * self.px_slow + (1.0 - ac) * self.xt_pow[self.head]).astype(REAL_DTYPE)
+        xt_conj = np.conj(xt)
+        ac = REAL_DTYPE(self.coh_alpha)
+        one_m_ac = REAL_DTYPE(1.0 - self.coh_alpha)
+        dt_pow = _cpow(dt)
+        self.cdx = ac * self.cdx + one_m_ac * (dt * xt_conj[None, :])
+        self.pd = ac * self.pd + one_m_ac * dt_pow
+        self.px_slow = ac * self.px_slow + one_m_ac * xp
         if self.frame == 1:
             rho_dx = np.zeros((self.num_mics, self.num_bins), dtype=REAL_DTYPE)
         else:
-            rho_dx = np.minimum(_cpow(self.cdx) / np.maximum(self.pd * self.px_slow[None, :], REALMIN), 1.0).astype(REAL_DTYPE)
+            rho_dx = np.minimum(_cpow(self.cdx) / np.maximum(self.pd * self.px_slow[None, :], REALMIN), REAL_DTYPE(1.0))
 
-        af = self.epc_coh_alpha
-        xp = self.xt_pow[self.head]
-        self.rex = (af * self.rex + (1.0 - af) * (e_prior * np.conj(xt)[None, :])).astype(COMPLEX_DTYPE)
-        self.pe_sm = (af * self.pe_sm + (1.0 - af) * ep).astype(REAL_DTYPE)
-        self.px_fast = xp.copy() if self.frame == 1 else (af * self.px_fast + (1.0 - af) * xp).astype(REAL_DTYPE)
+        af = REAL_DTYPE(self.epc_coh_alpha)
+        one_m_af = REAL_DTYPE(1.0 - self.epc_coh_alpha)
+        self.rex = af * self.rex + one_m_af * (e_prior * xt_conj[None, :])
+        self.pe_sm = af * self.pe_sm + one_m_af * ep
+        self.px_fast = xp.copy() if self.frame == 1 else (af * self.px_fast + one_m_af * xp)
         if self.frame == 1:
             raw_ex = np.zeros((self.num_mics, self.num_bins), dtype=REAL_DTYPE)
             g_loc = np.zeros((self.num_mics, self.num_bins), dtype=REAL_DTYPE)
         else:
-            raw_ex = np.minimum(_cpow(self.rex) / np.maximum(self.pe_sm * self.px_fast[None, :], REALMIN), 1.0).astype(REAL_DTYPE)
+            raw_ex = np.minimum(_cpow(self.rex) / np.maximum(self.pe_sm * self.px_fast[None, :], REALMIN), REAL_DTYPE(1.0))
             erb_px = np.maximum(self._erb_sum_mch(self.px_fast), REALMIN)
-            erb_ex = (self._erb_sum_mch(self.px_fast[None, :] * raw_ex) / erb_px[None, :]).astype(REAL_DTYPE)
-            g0 = self.epc_null_bias
-            g_bin = np.maximum((raw_ex - g0) / (1.0 - g0), 0.0) ** 2
-            g_erb = np.maximum((erb_ex - g0) / (1.0 - g0), 0.0) ** 2
-            g_loc = np.maximum(g_bin, g_erb).astype(REAL_DTYPE)
+            erb_ex = self._erb_sum_mch(self.px_fast[None, :] * raw_ex) / erb_px[None, :]
+            g0 = REAL_DTYPE(self.epc_null_bias)
+            inv_g = self._inv_one_minus_g0
+            g_bin = np.maximum((raw_ex - g0) * inv_g, REAL_DTYPE(0.0))
+            g_bin *= g_bin
+            g_erb = np.maximum((erb_ex - g0) * inv_g, REAL_DTYPE(0.0))
+            g_erb *= g_erb
+            g_loc = np.maximum(g_bin, g_erb)
 
         h_pow = _cpow(self.h)
         h_tot = np.sum(h_pow, axis=1)
         p_ceil = np.maximum(REAL_DTYPE(self.prior_total), h_tot)
-        q = self.drift_ratio * np.maximum(h_pow, self.drift_floor_part * h_tot[:, None, :]) + self.epc_q_vec[None, :, :] * g_loc[:, None, :]
-        p_prior = (self.p + q * np.maximum(1.0 - self.p / p_ceil[:, None, :], 0.0)).astype(REAL_DTYPE)
-        pred_err = np.sum(p_prior * xt_pow_lags[None, :, :], axis=1).astype(REAL_DTYPE)
+        q = (
+            REAL_DTYPE(self.drift_ratio) * np.maximum(h_pow, REAL_DTYPE(self.drift_floor_part) * h_tot[:, None, :])
+            + self.epc_q_vec[None, :, :] * g_loc[:, None, :]
+        )
+        p_prior = self.p + q * np.maximum(REAL_DTYPE(1.0) - self.p / p_ceil[:, None, :], REAL_DTYPE(0.0))
+        pred_err = np.sum(p_prior * xt_pow_lags[None, :, :], axis=1)
 
-        dt_pow = _cpow(dt)
-        nflr = (NOISE_REL_FLOOR * np.mean(dt_pow, axis=-1, keepdims=True) + REALMIN).astype(REAL_DTYPE)
+        nflr = REAL_DTYPE(NOISE_REL_FLOOR) * np.mean(dt_pow, axis=-1, keepdims=True) + REAL_DTYPE(REALMIN)
         rho_eff = np.maximum(rho_dx, g_loc)
-        nm = ((1.0 - rho_eff) * ep + nflr).astype(REAL_DTYPE)
+        one_m_rho = REAL_DTYPE(1.0) - rho_eff
+        nm = one_m_rho * ep + nflr
         if self.R is None:
             self.R = nm.copy()
         else:
-            l_fall = self.r_fall_alpha + self.r_epc_release * g_loc
-            lr = np.where(nm > self.R, self.r_rise_alpha, l_fall).astype(REAL_DTYPE)
-            self.R = ((1.0 - lr) * self.R + lr * nm).astype(REAL_DTYPE)
-        self.R = np.maximum(self.R, nflr).astype(REAL_DTYPE)
-        r_eff = np.maximum(self.R, (1.0 - rho_eff) * self._erb_mean_mch(ep)).astype(REAL_DTYPE)
+            l_fall = REAL_DTYPE(self.r_fall_alpha) + REAL_DTYPE(self.r_epc_release) * g_loc
+            lr = np.where(nm > self.R, REAL_DTYPE(self.r_rise_alpha), l_fall)
+            self.R = (REAL_DTYPE(1.0) - lr) * self.R + lr * nm
+        self.R = np.maximum(self.R, nflr)
+        r_eff = np.maximum(self.R, one_m_rho * self._erb_mean_mch(ep))
 
         denom = pred_err + r_eff
-        floor_d = np.maximum(EPS * np.max(denom, axis=-1, keepdims=True), REALMIN).astype(REAL_DTYPE)
-        inv_denom = (REAL_DTYPE(1.0) / np.maximum(denom, floor_d)).astype(REAL_DTYPE)
+        floor_d = np.maximum(REAL_DTYPE(EPS) * np.max(denom, axis=-1, keepdims=True), REAL_DTYPE(REALMIN))
+        inv_denom = REAL_DTYPE(1.0) / np.maximum(denom, floor_d)
         if self._jump_hold > 0:
             self._jump_hold -= 1
         else:
-            e_norm = (e_prior * inv_denom).astype(COMPLEX_DTYPE)
+            e_norm = e_prior * inv_denom
             alpha = p_prior * inv_denom[:, None, :]
-            self.h = (self.h + (p_prior * e_norm[:, None, :]) * np.conj(xt_lags)[None, :, :]).astype(COMPLEX_DTYPE)
-            self.p = np.maximum(p_prior * (1.0 - alpha * xt_pow_lags[None, :, :]), 0.0).astype(REAL_DTYPE)
+            self.h = self.h + (p_prior * e_norm[:, None, :]) * np.conj(xt_lags)[None, :, :]
+            self.p = np.maximum(p_prior * (REAL_DTYPE(1.0) - alpha * xt_pow_lags[None, :, :]), REAL_DTYPE(0.0))
 
         sum_px = float(np.sum(xp))
         sum_pd0 = float(np.sum(dt_pow[0]))
@@ -774,12 +833,15 @@ class MultiChannelKalmanLinearAEC:
         excited = self.px_fast > 1.0e-6
         coh_ex_m0 = float(np.mean(raw_ex[0, excited])) if np.any(excited) else 0.0
         self.last_coh_ex = coh_ex_m0 if far_active else 0.0
+        return e_prior.T, echo_hat.T, pred_err.T, r_eff.T
 
+    def step(self, X_far_f: np.ndarray, D_mic_fm: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        e_p, y_h, p_e, r_e = self._step_core(X_far_f, D_mic_fm)
         return (
-            e_prior.T.astype(np.complex128),
-            echo_hat.T.astype(np.complex128),
-            pred_err.T.astype(np.float64),
-            r_eff.T.astype(np.float64),
+            e_p.astype(np.complex128),
+            y_h.astype(np.complex128),
+            p_e.astype(np.float64),
+            r_e.astype(np.float64),
         )
 
 
@@ -922,6 +984,107 @@ class UniversalResNNFeatureExtractor:
         lf_q8[:, 2] = ((eta_q15[:k_lf].astype(np.int32) + 64) >> 7).astype(np.int16)
         return erb_q8, lf_q8
 
+    def extract_sequence(
+        self,
+        E_sp_seq: np.ndarray,
+        Y_hat_seq: Optional[np.ndarray] = None,
+        X_far_seq: Optional[np.ndarray] = None,
+        eta_spatial_seq: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Vectorized clip-level feature extraction (0 LSB bit-exact to frame-by-frame ``extract_frame``)."""
+        self.reset()
+        n_bins = self.cfg.active_bins
+        e_b = np.asarray(E_sp_seq[:, :n_bins], dtype=np.complex128)
+        n_frames = e_b.shape[0]
+        if n_frames == 0:
+            return (
+                np.zeros((0, self.layout.num_bands, 4), dtype=np.int16),
+                np.zeros((0, self.layout.num_lf_bins, 3), dtype=np.int16),
+            )
+
+        pe_bin = e_b.real * e_b.real + e_b.imag * e_b.imag
+        if Y_hat_seq is not None:
+            y_b = np.asarray(Y_hat_seq[:, :n_bins], dtype=np.complex128)
+            py_bin = y_b.real * y_b.real + y_b.imag * y_b.imag
+        else:
+            py_bin = np.zeros((n_frames, n_bins), dtype=np.float64)
+
+        if X_far_seq is not None:
+            x_b = np.asarray(X_far_seq[:, :n_bins], dtype=np.complex128)
+            px_bin = x_b.real * x_b.real + x_b.imag * x_b.imag
+            ex_bin = e_b * np.conj(x_b)
+            s_ee = _ema_1d_c(pe_bin, self._alpha_coh)
+            s_xx = _ema_1d_c(px_bin, self._alpha_coh)
+            s_ex_r = _ema_1d_c(ex_bin.real, self._alpha_coh)
+            s_ex_i = _ema_1d_c(ex_bin.imag, self._alpha_coh)
+            self._s_ee[:] = s_ee[-1]
+            self._s_xx[:] = s_xx[-1]
+            self._s_ex[:] = s_ex_r[-1] + 1j * s_ex_i[-1]
+            self._coh_init = True
+            den = s_ee * s_xx
+            num = s_ex_r * s_ex_r + s_ex_i * s_ex_i
+            valid = (den > 1.0e-18) & (s_xx > 1.0e-12)
+            coh_ex_bin = np.clip(
+                np.divide(num, den, out=np.zeros((n_frames, n_bins), dtype=np.float64), where=valid),
+                0.0,
+                1.0,
+            )
+        else:
+            coh_ex_bin = np.zeros((n_frames, n_bins), dtype=np.float64)
+
+        if eta_spatial_seq is None:
+            eta_bin = np.full((n_frames, n_bins), 0.5, dtype=np.float64)
+        else:
+            eta_bin = np.clip(np.asarray(eta_spatial_seq[:, :n_bins], dtype=np.float64), 0.0, 1.0)
+
+        pe_q18 = np.clip(np.round(pe_bin * Q18_SCALE), 0.0, float(Q18_MAX)).astype(np.uint32)
+        py_q18 = np.clip(np.round(py_bin * Q18_SCALE), 0.0, float(Q18_MAX)).astype(np.uint32)
+        coh_ex_q15 = np.clip(np.round(coh_ex_bin * 32767.0), 0.0, 32767.0).astype(np.int16)
+        eta_q15 = np.clip(np.round(eta_bin * 32767.0), 0.0, 32767.0).astype(np.int16)
+
+        pe_erb_q18 = self.layout.pool_power_q18(pe_q18)
+        py_erb_q18 = self.layout.pool_power_q18(py_q18)
+        coh_ex_erb_q15 = self.layout.pool_q15(coh_ex_q15)
+        eta_erb_q15 = self.layout.pool_q15(eta_q15)
+
+        log_pe_erb = log2_u32_q8(pe_erb_q18, self.cfg.q18_shift)
+        log_py_erb = log2_u32_q8(py_erb_q18, self.cfg.q18_shift)
+
+        # Bit-exact integer causal CMN tracker over T frames
+        frame_means = (np.sum(log_pe_erb, axis=1, dtype=np.int64) // self.layout.num_bands).tolist()
+        max_pes = np.max(pe_erb_q18, axis=1).tolist()
+        cmn_mu = np.empty(n_frames, dtype=np.int32)
+        mu = 0
+        inited = False
+        a_q15 = self._cmn_alpha_q15
+        one_m_a = 32768 - a_q15
+        for t in range(n_frames):
+            fm = frame_means[t]
+            if not inited:
+                if max_pes[t] > 0:
+                    mu = fm
+                    inited = True
+            else:
+                mu = (a_q15 * mu + one_m_a * fm + 16384) >> 15
+            cmn_mu[t] = mu
+        self._cmn_mu_q8 = mu
+        self._cmn_init = inited
+
+        erb_q8 = np.empty((n_frames, self.layout.num_bands, 4), dtype=np.int16)
+        erb_q8[:, :, 0] = np.clip(log_pe_erb - cmn_mu[:, None], FEAT_Q8_MIN, FEAT_Q8_MAX).astype(np.int16)
+        erb_q8[:, :, 1] = np.clip(log_py_erb - log_pe_erb, FEAT_Q8_MIN, FEAT_Q8_MAX).astype(np.int16)
+        erb_q8[:, :, 2] = ((coh_ex_erb_q15.astype(np.int32) + 64) >> 7).astype(np.int16)
+        erb_q8[:, :, 3] = ((eta_erb_q15.astype(np.int32) + 64) >> 7).astype(np.int16)
+
+        k_lf = self.layout.num_lf_bins
+        log_pe_lf = log2_u32_q8(pe_q18[:, :k_lf], self.cfg.q18_shift)
+        log_py_lf = log2_u32_q8(py_q18[:, :k_lf], self.cfg.q18_shift)
+        lf_q8 = np.empty((n_frames, k_lf, 3), dtype=np.int16)
+        lf_q8[:, :, 0] = np.clip(log_pe_lf - cmn_mu[:, None], FEAT_Q8_MIN, FEAT_Q8_MAX).astype(np.int16)
+        lf_q8[:, :, 1] = np.clip(log_py_lf - log_pe_lf, FEAT_Q8_MIN, FEAT_Q8_MAX).astype(np.int16)
+        lf_q8[:, :, 2] = ((eta_q15[:, :k_lf].astype(np.int32) + 64) >> 7).astype(np.int16)
+        return erb_q8, lf_q8
+
 
 class DspFrontEnd:
     """Linear front-end (HPF -> TDC -> 1/2-ch Kalman -> Linear DS) feeding UniversalResNNFeatureExtractor."""
@@ -1060,19 +1223,31 @@ class DspFrontEnd:
         *,
         compensate_latency: bool = True,
         bypass_aec: bool = False,
+        synthesize_pcm: bool = True,
     ) -> FrontEndClipOutput:
-        """Process a full clip hop-by-hop -> fixed-point features, linear spectra, and linear waveform."""
+        """Vectorized clip processor (batch HPF/STFT/EMA/features; skips irfft when ``synthesize_pcm=False``)."""
         f_arr = np.asarray(far, dtype=np.float64).reshape(-1)
         m_arr = np.asarray(mic_mch, dtype=np.float64)
         if m_arr.ndim == 1:
             m_arr = m_arr[:, None]
         n_samples = len(m_arr)
+        if n_samples == 0:
+            return FrontEndClipOutput(
+                erb_q8=np.zeros((0, self.layout.num_bands, 4), dtype=np.int16),
+                lf_q8=np.zeros((0, self.layout.num_lf_bins, 3), dtype=np.int16),
+                e_sp=np.zeros((0, self.cfg.num_freqs), dtype=np.complex64),
+                linear_pcm=np.zeros(0, dtype=np.float32),
+                tdc_delay_samples=0,
+                tdc_locked=False,
+            )
+
         far_fit = np.zeros(n_samples, dtype=np.float64)
         take = min(n_samples, len(f_arr))
         far_fit[:take] = f_arr[:take]
 
         self.reset()
         hop = self.cfg.hop_size
+        nfft = self.cfg.fft_size
         n_chunks = (n_samples + hop - 1) // hop
         total_chunks = n_chunks + (1 if compensate_latency else 0)
         f_pad = np.zeros(total_chunks * hop, dtype=np.float64)
@@ -1080,34 +1255,101 @@ class DspFrontEnd:
         f_pad[:n_samples] = far_fit
         m_pad[:n_samples] = m_arr[:, : self.num_mics]
 
-        erbs = []
-        lfs = []
-        specs = []
-        blocks = []
-        for c in range(total_chunks):
-            erb_q8, lf_q8, e_sp, lin_blk = self.process_frame(
-                f_pad[c * hop : (c + 1) * hop],
-                m_pad[c * hop : (c + 1) * hop],
-                flush=(compensate_latency and c == n_chunks),
-                bypass_aec=bypass_aec,
-            )
-            if c < n_chunks:
-                erbs.append(erb_q8)
-                lfs.append(lf_q8)
-                specs.append(e_sp)
-            blocks.append(lin_blk)
+        # 1. Batch HPF (bit-exact to streaming CausalHPF; flush chunk remains zeros)
+        far_hp_all = np.zeros_like(f_pad)
+        mic_hp_all = np.zeros_like(m_pad)
+        if self.far_hpf.coeffs is not None:
+            bf, af = self.far_hpf.coeffs
+            far_hp_all[: n_chunks * hop] = lfilter(bf, af, f_pad[: n_chunks * hop], axis=0)
+            bm, am = self.mic_hpf.coeffs  # type: ignore[misc]
+            mic_hp_all[: n_chunks * hop] = lfilter(bm, am, m_pad[: n_chunks * hop], axis=0)
+        else:
+            far_hp_all[: n_chunks * hop] = f_pad[: n_chunks * hop]
+            mic_hp_all[: n_chunks * hop] = m_pad[: n_chunks * hop]
 
-        out_full = np.concatenate(blocks) if blocks else np.zeros(0, dtype=np.float64)
-        linear_pcm = (
-            out_full[hop : hop + n_samples].astype(np.float32)
-            if compensate_latency
-            else out_full[:n_samples].astype(np.float32)
+        # 2. Batch mic STFT (bit-exact to StreamingSTFT.analyze)
+        D_mic_all = _batch_stft_rfft(mic_hp_all, self.mic_stft.window, hop, nfft)  # (total_chunks, 257, M)
+
+        # 3. Causal TDC aligner + linear Kalman AEC loop
+        n_freqs = self.cfg.num_freqs
+        E_prior_all = np.empty((total_chunks, n_freqs, self.num_mics), dtype=COMPLEX_DTYPE)
+        Y_hat_all = None if bypass_aec else np.empty((total_chunks, n_freqs, self.num_mics), dtype=COMPLEX_DTYPE)
+        X_far_all = np.empty((total_chunks, n_freqs), dtype=COMPLEX_DTYPE)
+
+        for c in range(total_chunks):
+            f_blk = far_hp_all[c * hop : (c + 1) * hop]
+            m0_blk = mic_hp_all[c * hop : (c + 1) * hop, 0]
+            D_c = D_mic_all[c]
+            self.aligner.feedback_erle(self.aec.smoothed_erle_db, self.aec.last_coh_ex)
+            X_far, X_far_raw, delay_changed, is_first_lock = self.aligner.ingest_far_and_analyze(f_blk)
+            if delay_changed and not bypass_aec:
+                self.aec.handle_delay_jump(is_first_lock=is_first_lock)
+            self.aligner.update_online_tdc(X_far_raw, D_c[:, 0], f_blk, m0_blk)
+            X_far_all[c] = X_far
+            if bypass_aec:
+                E_prior_all[c] = D_c
+            else:
+                e_p, y_h, _, _ = self.aec._step_core(X_far, D_c)
+                E_prior_all[c] = e_p
+                Y_hat_all[c] = y_h  # type: ignore[index]
+
+        # 4. Vectorized DS beamforming, 2-mic spatial coherence EMA, and Q8 feature extraction
+        n_bins = self.cfg.active_bins
+        if self.num_mics >= 2:
+            E_sp_all = 0.5 * (E_prior_all[:, :, 0] + E_prior_all[:, :, 1])
+            Y_sp_seq: Optional[np.ndarray] = (
+                0.5 * (Y_hat_all[:n_chunks, :, 0] + Y_hat_all[:n_chunks, :, 1]) if Y_hat_all is not None else None
+            )
+            e0 = E_prior_all[:n_chunks, :n_bins, 0].astype(np.complex128)
+            e1 = E_prior_all[:n_chunks, :n_bins, 1].astype(np.complex128)
+            p0 = e0.real * e0.real + e0.imag * e0.imag
+            p1 = e1.real * e1.real + e1.imag * e1.imag
+            re01 = e0.real * e1.real + e0.imag * e1.imag
+            pm0 = _ema_1d_c(p0, self._alpha_psd)
+            pm1 = _ema_1d_c(p1, self._alpha_psd)
+            rc01 = _ema_1d_c(re01, self._alpha_psd)
+            self._p_mic0[:] = pm0[-1]
+            self._p_mic1[:] = pm1[-1]
+            self._re_c01[:] = rc01[-1]
+            self._psd_init = True
+            den = np.sqrt(np.maximum(pm0 * pm1, 0.0))
+            r01 = np.divide(rc01, den, out=np.zeros_like(den), where=den > 1.0e-18)
+            eta01_seq: Optional[np.ndarray] = np.clip(0.5 + 0.5 * r01, 0.0, 1.0)
+        else:
+            E_sp_all = E_prior_all[:, :, 0]
+            Y_sp_seq = Y_hat_all[:n_chunks, :, 0] if Y_hat_all is not None else None
+            eta01_seq = None
+
+        erb_q8, lf_q8 = self.feature_extractor.extract_sequence(
+            E_sp_seq=E_sp_all[:n_chunks],
+            Y_hat_seq=Y_sp_seq,
+            X_far_seq=X_far_all[:n_chunks],
+            eta_spatial_seq=eta01_seq,
         )
+
+        E_sp_out = E_sp_all.copy()
+        E_sp_out[:, 0] = 0.0
+        E_sp_out[:, 1] = 0.0
+        E_sp_out[:, n_freqs - 1] = 0.0
+
+        if synthesize_pcm:
+            time_wins = np.fft.irfft(E_sp_out.astype(np.complex128), n=nfft, axis=1) * self.mic_stft.window[None, :]
+            out_full = np.zeros((total_chunks + 1) * hop, dtype=np.float64)
+            out_full[: total_chunks * hop] += time_wins[:, :hop].reshape(-1)
+            out_full[hop : (total_chunks + 1) * hop] += time_wins[:, hop:].reshape(-1)
+            linear_pcm = (
+                out_full[hop : hop + n_samples].astype(np.float32)
+                if compensate_latency
+                else out_full[:n_samples].astype(np.float32)
+            )
+        else:
+            linear_pcm = np.zeros(0, dtype=np.float32)
+
         tdc_locked = bool(self.aligner.tdc.locked) if self.aligner.tdc is not None else True
         return FrontEndClipOutput(
-            erb_q8=np.stack(erbs, axis=0) if erbs else np.zeros((0, self.layout.num_bands, 4), dtype=np.int16),
-            lf_q8=np.stack(lfs, axis=0) if lfs else np.zeros((0, self.layout.num_lf_bins, 3), dtype=np.int16),
-            e_sp=np.stack(specs, axis=0) if specs else np.zeros((0, self.cfg.num_freqs), dtype=np.complex64),
+            erb_q8=erb_q8,
+            lf_q8=lf_q8,
+            e_sp=E_sp_out[:n_chunks].astype(np.complex64),
             linear_pcm=linear_pcm,
             tdc_delay_samples=int(self.aligner.est_delay_samples),
             tdc_locked=tdc_locked,

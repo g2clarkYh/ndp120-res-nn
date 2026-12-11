@@ -157,6 +157,72 @@ class TestFrontendAndBands(unittest.TestCase):
         self.assertEqual(g_q15.shape, (257,))
         self.assertTrue(0 <= p_q15 <= 32767)
 
+    def test_vectorized_extractor_and_process_clip_match_streaming(self) -> None:
+        rng = np.random.default_rng(1234)
+        T = 80
+        e_seq = (rng.normal(0.0, 0.15, (T, 257)) + 1j * rng.normal(0.0, 0.15, (T, 257))).astype(np.complex128)
+        y_seq = (rng.normal(0.0, 0.08, (T, 257)) + 1j * rng.normal(0.0, 0.08, (T, 257))).astype(np.complex128)
+        x_seq = (rng.normal(0.0, 0.20, (T, 257)) + 1j * rng.normal(0.0, 0.20, (T, 257))).astype(np.complex128)
+        eta_seq = rng.uniform(0.0, 1.0, (T, 256))
+
+        ext_stream = UniversalResNNFeatureExtractor()
+        erbs_s, lfs_s = [], []
+        for t in range(T):
+            e_q8, l_q8 = ext_stream.extract_frame(e_seq[t], Y_hat=y_seq[t], X_far=x_seq[t], eta_spatial=eta_seq[t])
+            erbs_s.append(e_q8)
+            lfs_s.append(l_q8)
+        erb_stream = np.stack(erbs_s, axis=0)
+        lf_stream = np.stack(lfs_s, axis=0)
+
+        ext_vec = UniversalResNNFeatureExtractor()
+        erb_vec, lf_vec = ext_vec.extract_sequence(e_seq, Y_hat_seq=y_seq, X_far_seq=x_seq, eta_spatial_seq=eta_seq)
+        np.testing.assert_array_equal(erb_vec, erb_stream)
+        np.testing.assert_array_equal(lf_vec, lf_stream)
+
+        # Verify vectorized DspFrontEnd.process_clip matches frame-by-frame process_frame
+        fs = 16000
+        n = fs
+        far = rng.normal(0.0, 0.15, size=n).astype(np.float64)
+        echo0 = np.zeros(n, dtype=np.float64)
+        echo1 = np.zeros(n, dtype=np.float64)
+        echo0[48:] = 0.4 * far[:-48]
+        echo1[50:] = 0.35 * far[:-50]
+        t_ax = np.arange(n, dtype=np.float64) / fs
+        near = 0.1 * np.sin(2.0 * math.pi * 520.0 * t_ax)
+        mic_2ch = np.stack([near + echo0, near + echo1], axis=1)
+
+        fe_vec = DspFrontEnd(AudioDSPConfig(), tdc_mode="online", num_mics=2)
+        out_vec = fe_vec.process_clip(far, mic_2ch, compensate_latency=True, synthesize_pcm=True)
+        out_nopcm = fe_vec.process_clip(far, mic_2ch, compensate_latency=True, synthesize_pcm=False)
+        np.testing.assert_array_equal(out_vec.erb_q8, out_nopcm.erb_q8)
+        np.testing.assert_array_equal(out_vec.lf_q8, out_nopcm.lf_q8)
+        self.assertEqual(out_nopcm.linear_pcm.size, 0)
+
+        fe_frm = DspFrontEnd(AudioDSPConfig(), tdc_mode="online", num_mics=2)
+        hop = 256
+        n_chunks = (n + hop - 1) // hop
+        f_pad = np.zeros((n_chunks + 1) * hop, dtype=np.float64)
+        m_pad = np.zeros(((n_chunks + 1) * hop, 2), dtype=np.float64)
+        f_pad[:n] = far
+        m_pad[:n] = mic_2ch
+        erbs_f, lfs_f, specs_f = [], [], []
+        for c in range(n_chunks + 1):
+            eq, lq, sp, _ = fe_frm.process_frame(
+                f_pad[c * hop : (c + 1) * hop],
+                m_pad[c * hop : (c + 1) * hop],
+                flush=(c == n_chunks),
+            )
+            if c < n_chunks:
+                erbs_f.append(eq)
+                lfs_f.append(lq)
+                specs_f.append(sp)
+        self.assertLessEqual(int(np.max(np.abs(out_vec.erb_q8.astype(np.int32) - np.stack(erbs_f).astype(np.int32)))), 1)
+        self.assertLessEqual(int(np.max(np.abs(out_vec.lf_q8.astype(np.int32) - np.stack(lfs_f).astype(np.int32)))), 1)
+        corr_spec = float(
+            np.corrcoef(np.abs(out_vec.e_sp).ravel(), np.abs(np.stack(specs_f)).ravel())[0, 1]
+        )
+        self.assertGreater(corr_spec, 0.99999)
+
     def test_no_parent_bf_imports_in_package(self) -> None:
         pkg_dir = PKG_ROOT / "res_nn"
         for py in pkg_dir.glob("*.py"):
