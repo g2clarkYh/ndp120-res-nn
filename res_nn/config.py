@@ -3,12 +3,12 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 
 @dataclass(frozen=True)
 class AudioDSPConfig:
-    """NDP120 hardware-locked 2-mic STFT/AEC/BF front-end parameters."""
+    """STFT grid & front-end parameters (NN & UniversalResNNFeatureExtractor are geometry/AEC decoupled)."""
 
     sample_rate: int = 16000
     fft_size: int = 512
@@ -21,6 +21,7 @@ class AudioDSPConfig:
     max_delay_samples: int = 768
     causal_margin_samples: int = 16
     psd_tau_s: float = 0.064
+    coherence_tau_s: float = 0.128
     q18_shift: int = 18
     cmn_tau_s: float = 1.6
 
@@ -92,14 +93,19 @@ class ModelConfig:
 
 @dataclass(frozen=True)
 class SynthConfig:
-    """2-Mic 71mm room simulation & nonlinear loudspeaker echo synthesis parameters."""
+    """Geometry- & front-end-decoupled room simulation and nonlinear loudspeaker echo synthesis parameters."""
 
     clip_seconds: float = 4.0
     early_refl_ms: float = 40.0
     early_fade_ms: float = 5.0
     rt60_min_s: float = 0.12
     rt60_max_s: float = 0.60
-    mic_spacing_mm: float = 71.0
+    mic_spacing_min_mm: float = 35.0
+    mic_spacing_max_mm: float = 120.0
+    mic_spacing_mm: Optional[float] = None  # None = sample uniformly in [min, max] for array-geometry decoupling
+    # Front-end diversity probabilities (decouples NN from 2-mic / Kalman-only assumptions)
+    prob_single_mic: float = 0.15
+    prob_aec_mismatch: float = 0.15
     # 4-regime scenario probabilities (must sum to 1.0)
     prob_double_talk: float = 0.40
     prob_far_only: float = 0.20
@@ -120,23 +126,28 @@ class SynthConfig:
 
 @dataclass(frozen=True)
 class TrainConfig:
-    """Two-stage FP32 -> HiFi3 INT8/INT16 QAT training hyperparameters."""
+    """Two-stage FP32 -> HiFi3 INT8/INT16 QAT training hyperparameters (max-quality hardware-auto defaults)."""
 
-    fp32_epochs: int = 25
-    qat_epochs: int = 20
-    batch_size: int = 64
+    fp32_epochs: int = 35
+    qat_epochs: int = 25
+    batch_size: int = 0       # 0 = auto-probe largest safe batch size for actual GPU/CPU
     fp32_lr: float = 1.5e-3
     qat_lr: float = 3.0e-4
     weight_decay: float = 1.0e-4
     grad_clip_norm: float = 2.0
-    num_workers: int = 2
+    ema_decay: float = 0.999  # Exponential Moving Average decay (<=0 disables EMA)
+    aug_prob: float = 0.50    # On-GPU feature jitter & spatial dropout probability during training
+    num_workers: int = -1     # -1 = auto-select based on CPU cores & storage mode
+    cache_mode: str = "auto"  # "auto" | "ram_preload" | "local_ssd" | "stream"
     seed: int = 20261211
 
-    # Intelligibility-first loss weights
+    # Intelligibility-first hybrid loss weights
     compress_exp: float = 0.3
     speech_under_weight: float = 2.0
     silence_over_weight: float = 2.0
+    l2_loss_weight: float = 0.25
     mod_loss_weight: float = 0.30
+    smooth_loss_weight: float = 0.05
     lf_loss_weight: float = 0.40
     vad_loss_weight: float = 0.15
 

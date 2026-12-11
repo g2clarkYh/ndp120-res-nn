@@ -1,8 +1,8 @@
-"""Self-contained 2-Mic Linear UnifiedKalman AEC + PBFD-512 TDC + Broadside DS + Q8 Feature Extractor.
+"""Self-contained Linear AEC + PBFD-512 TDC + DS Front-End & Decoupled UniversalResNNFeatureExtractor.
 
-Strictly standalone (zero imports outside ``res_nn``) and mathematically aligned 1:1 with the
-NDP120 HiFi3 DSP front-end (16 kHz / 512 FFT / 256 hop periodic sqrt-Hann WOLA, 80 Hz RBJ HPF,
-L=6 UnifiedKalman, 71 mm 90 deg broadside DS, and Q18 -> Q8 integer log2 feature quantization).
+Strictly standalone (zero imports outside ``res_nn``). ``UniversalResNNFeatureExtractor`` depends
+ONLY on the STFT grid (16 kHz / 512 FFT / 256 hop) and works with any linear front-end (1-mic or
+multi-mic, Kalman / NLMS / PBFDAF / RLS / external AEC / no-AEC pure NS) and any mic spacing.
 """
 from __future__ import annotations
 
@@ -795,8 +795,136 @@ class FrontEndClipOutput:
     tdc_locked: bool
 
 
+class UniversalResNNFeatureExtractor:
+    """Front-end- and geometry-decoupled fixed-point Q8 feature extractor for Dual-Path RES-NN.
+
+    Takes only STFT spectra ``E_sp`` (required), plus optional ``Y_hat`` (linear AEC echo estimate),
+    ``X_far`` (far-end reference), and ``eta_spatial`` (phase-aligned spatial coherence in [0, 1]).
+    Outputs exact HiFi3 integer ``erb_q8 (32, 4)`` and ``lf_q8 (48, 3)``:
+      - ``erb[:, 0]``, ``lf[:, 0]``: causal CMN-normalized ``log2(|E_sp|^2)`` in Q8
+      - ``erb[:, 1]``, ``lf[:, 1]``: scale-invariant ``log2(|Y_hat|^2 / |E_sp|^2)`` in Q8
+      - ``erb[:, 2]``: scale-invariant residual-to-far squared coherence ``gamma^2_EX`` in Q8 [0, 256]
+      - ``erb[:, 3]``, ``lf[:, 2]``: spatial target coherence ``eta`` in Q8 [0, 256] (neutral 128 when None)
+    """
+
+    def __init__(
+        self,
+        dsp_cfg: Optional[AudioDSPConfig] = None,
+        layout: Optional[ErbBandLayout] = None,
+    ) -> None:
+        self.cfg = AudioDSPConfig() if dsp_cfg is None else dsp_cfg
+        self.layout = build_erb_layout(self.cfg.sample_rate, self.cfg.fft_size) if layout is None else layout
+        frame_s = float(self.cfg.hop_size) / float(self.cfg.sample_rate)
+        self._alpha_coh = float(math.exp(-frame_s / max(self.cfg.coherence_tau_s, 1.0e-3)))
+        self._cmn_alpha_q15 = int(round(math.exp(-frame_s / max(self.cfg.cmn_tau_s, 1.0e-2)) * 32768.0))
+        n_bins = self.cfg.active_bins
+        self._s_ee = np.zeros(n_bins, dtype=np.float64)
+        self._s_xx = np.zeros(n_bins, dtype=np.float64)
+        self._s_ex = np.zeros(n_bins, dtype=np.complex128)
+        self._coh_init = False
+        self._cmn_mu_q8: int = 0
+        self._cmn_init = False
+
+    def reset(self) -> None:
+        self._s_ee.fill(0.0)
+        self._s_xx.fill(0.0)
+        self._s_ex.fill(0.0)
+        self._coh_init = False
+        self._cmn_mu_q8 = 0
+        self._cmn_init = False
+
+    def _to_q18(self, power_f64: np.ndarray) -> np.ndarray:
+        return np.clip(np.round(power_f64[: self.cfg.active_bins] * Q18_SCALE), 0.0, float(Q18_MAX)).astype(np.uint32)
+
+    def extract_frame(
+        self,
+        E_sp: np.ndarray,
+        Y_hat: Optional[np.ndarray] = None,
+        X_far: Optional[np.ndarray] = None,
+        eta_spatial: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Extract one frame of fixed-point ``(erb_q8 (32, 4), lf_q8 (48, 3))`` from generic STFT spectra."""
+        n_bins = self.cfg.active_bins
+        e_b = np.asarray(E_sp[:n_bins], dtype=np.complex128)
+        pe_bin = e_b.real * e_b.real + e_b.imag * e_b.imag
+
+        if Y_hat is not None:
+            y_b = np.asarray(Y_hat[:n_bins], dtype=np.complex128)
+            py_bin = y_b.real * y_b.real + y_b.imag * y_b.imag
+        else:
+            py_bin = np.zeros(n_bins, dtype=np.float64)
+
+        if X_far is not None:
+            x_b = np.asarray(X_far[:n_bins], dtype=np.complex128)
+            px_bin = x_b.real * x_b.real + x_b.imag * x_b.imag
+            ex_bin = e_b * np.conj(x_b)
+            if not self._coh_init:
+                self._s_ee[:] = pe_bin
+                self._s_xx[:] = px_bin
+                self._s_ex[:] = ex_bin
+                self._coh_init = True
+            else:
+                a = self._alpha_coh
+                b = 1.0 - a
+                self._s_ee = a * self._s_ee + b * pe_bin
+                self._s_xx = a * self._s_xx + b * px_bin
+                self._s_ex = a * self._s_ex + b * ex_bin
+            den = self._s_ee * self._s_xx
+            num = self._s_ex.real * self._s_ex.real + self._s_ex.imag * self._s_ex.imag
+            valid = (den > 1.0e-18) & (self._s_xx > 1.0e-12)
+            coh_ex_bin = np.clip(
+                np.divide(num, den, out=np.zeros(n_bins, dtype=np.float64), where=valid),
+                0.0,
+                1.0,
+            )
+        else:
+            coh_ex_bin = np.zeros(n_bins, dtype=np.float64)
+
+        if eta_spatial is None:
+            eta_bin = np.full(n_bins, 0.5, dtype=np.float64)
+        else:
+            eta_bin = np.clip(np.asarray(eta_spatial[:n_bins], dtype=np.float64), 0.0, 1.0)
+
+        pe_q18 = self._to_q18(pe_bin)
+        py_q18 = self._to_q18(py_bin)
+        coh_ex_q15 = np.clip(np.round(coh_ex_bin * 32767.0), 0.0, 32767.0).astype(np.int16)
+        eta_q15 = np.clip(np.round(eta_bin * 32767.0), 0.0, 32767.0).astype(np.int16)
+
+        pe_erb_q18 = self.layout.pool_power_q18(pe_q18)
+        py_erb_q18 = self.layout.pool_power_q18(py_q18)
+        coh_ex_erb_q15 = self.layout.pool_q15(coh_ex_q15)
+        eta_erb_q15 = self.layout.pool_q15(eta_q15)
+
+        log_pe_erb = log2_u32_q8(pe_erb_q18, self.cfg.q18_shift)
+        log_py_erb = log2_u32_q8(py_erb_q18, self.cfg.q18_shift)
+
+        frame_mean_q8 = int(np.sum(log_pe_erb, dtype=np.int64) // self.layout.num_bands)
+        if not self._cmn_init:
+            if int(np.max(pe_erb_q18)) > 0:
+                self._cmn_mu_q8 = frame_mean_q8
+                self._cmn_init = True
+        else:
+            a_q15 = self._cmn_alpha_q15
+            self._cmn_mu_q8 = int((a_q15 * self._cmn_mu_q8 + (32768 - a_q15) * frame_mean_q8 + 16384) >> 15)
+
+        erb_q8 = np.empty((self.layout.num_bands, 4), dtype=np.int16)
+        erb_q8[:, 0] = np.clip(log_pe_erb - self._cmn_mu_q8, FEAT_Q8_MIN, FEAT_Q8_MAX).astype(np.int16)
+        erb_q8[:, 1] = np.clip(log_py_erb - log_pe_erb, FEAT_Q8_MIN, FEAT_Q8_MAX).astype(np.int16)
+        erb_q8[:, 2] = ((coh_ex_erb_q15.astype(np.int32) + 64) >> 7).astype(np.int16)
+        erb_q8[:, 3] = ((eta_erb_q15.astype(np.int32) + 64) >> 7).astype(np.int16)
+
+        k_lf = self.layout.num_lf_bins
+        log_pe_lf = log2_u32_q8(pe_q18[:k_lf], self.cfg.q18_shift)
+        log_py_lf = log2_u32_q8(py_q18[:k_lf], self.cfg.q18_shift)
+        lf_q8 = np.empty((k_lf, 3), dtype=np.int16)
+        lf_q8[:, 0] = np.clip(log_pe_lf - self._cmn_mu_q8, FEAT_Q8_MIN, FEAT_Q8_MAX).astype(np.int16)
+        lf_q8[:, 1] = np.clip(log_py_lf - log_pe_lf, FEAT_Q8_MIN, FEAT_Q8_MAX).astype(np.int16)
+        lf_q8[:, 2] = ((eta_q15[:k_lf].astype(np.int32) + 64) >> 7).astype(np.int16)
+        return erb_q8, lf_q8
+
+
 class DspFrontEnd:
-    """1:1 NDP120 linear front-end (HPF -> TDC -> 2-ch Kalman -> Linear DS -> Q8 ERB/LF features)."""
+    """Linear front-end (HPF -> TDC -> 1/2-ch Kalman -> Linear DS) feeding UniversalResNNFeatureExtractor."""
 
     def __init__(
         self,
@@ -830,16 +958,14 @@ class DspFrontEnd:
             hop=self.cfg.hop_size,
             num_partitions=self.cfg.kalman_partitions,
         )
+        self.feature_extractor = UniversalResNNFeatureExtractor(dsp_cfg=self.cfg, layout=self.layout)
 
         frame_s = float(self.cfg.hop_size) / float(self.cfg.sample_rate)
         self._alpha_psd = float(math.exp(-frame_s / max(self.cfg.psd_tau_s, 1.0e-3)))
-        self._cmn_alpha_q15 = int(round(math.exp(-frame_s / max(self.cfg.cmn_tau_s, 1.0e-2)) * 32768.0))
         self._p_mic0 = np.zeros(self.cfg.active_bins, dtype=np.float64)
         self._p_mic1 = np.zeros(self.cfg.active_bins, dtype=np.float64)
         self._re_c01 = np.zeros(self.cfg.active_bins, dtype=np.float64)
         self._psd_init = False
-        self._cmn_mu_q8: int = 0
-        self._cmn_init = False
         self.reset()
 
     def reset(self) -> None:
@@ -848,15 +974,11 @@ class DspFrontEnd:
         self.mic_stft.reset()
         self.aligner.reset()
         self.aec.reset()
+        self.feature_extractor.reset()
         self._p_mic0.fill(0.0)
         self._p_mic1.fill(0.0)
         self._re_c01.fill(0.0)
         self._psd_init = False
-        self._cmn_mu_q8 = 0
-        self._cmn_init = False
-
-    def _to_q18(self, power_f64: np.ndarray) -> np.ndarray:
-        return np.clip(np.round(power_f64[: self.cfg.active_bins] * Q18_SCALE), 0.0, float(Q18_MAX)).astype(np.uint32)
 
     def process_frame(
         self,
@@ -864,6 +986,7 @@ class DspFrontEnd:
         mic_hop: np.ndarray,
         *,
         flush: bool = False,
+        bypass_aec: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Process one 256-sample hop -> ``(erb_q8 (32,4), lf_q8 (48,3), e_sp (257,), linear_out (256,))``."""
         f_in = np.asarray(far_hop, dtype=np.float64).reshape(-1)
@@ -877,17 +1000,20 @@ class DspFrontEnd:
 
         self.aligner.feedback_erle(self.aec.smoothed_erle_db, self.aec.last_coh_ex)
         X_far, X_far_raw, delay_changed, is_first_lock = self.aligner.ingest_far_and_analyze(far_hp)
-        if delay_changed:
+        if delay_changed and not bypass_aec:
             self.aec.handle_delay_jump(is_first_lock=is_first_lock)
         self.aligner.update_online_tdc(X_far_raw, D_mic[:, 0], far_hp, mic_hp[:, 0])
 
-        E_prior, Y_hat, pred_err, _ = self.aec.step(X_far, D_mic)
+        if bypass_aec:
+            E_prior = D_mic
+            Y_hat: Optional[np.ndarray] = None
+        else:
+            E_prior, Y_hat, _, _ = self.aec.step(X_far, D_mic)
 
         n_bins = self.cfg.active_bins
         if self.num_mics >= 2:
             E_sp = 0.5 * (E_prior[:, 0] + E_prior[:, 1])
-            Y_sp = 0.5 * (Y_hat[:, 0] + Y_hat[:, 1])
-            perr_sp = 0.25 * (pred_err[:, 0] + pred_err[:, 1])
+            Y_sp: Optional[np.ndarray] = 0.5 * (Y_hat[:, 0] + Y_hat[:, 1]) if Y_hat is not None else None
 
             p0 = (E_prior[:n_bins, 0].real ** 2 + E_prior[:n_bins, 0].imag ** 2)
             p1 = (E_prior[:n_bins, 1].real ** 2 + E_prior[:n_bins, 1].imag ** 2)
@@ -905,12 +1031,11 @@ class DspFrontEnd:
                 self._re_c01 = a * self._re_c01 + b * re01
             den = np.sqrt(np.maximum(self._p_mic0 * self._p_mic1, 0.0))
             r01 = np.divide(self._re_c01, den, out=np.zeros_like(den), where=den > 1.0e-18)
-            eta01_bin = np.clip(0.5 + 0.5 * r01, 0.0, 1.0)
+            eta01_bin: Optional[np.ndarray] = np.clip(0.5 + 0.5 * r01, 0.0, 1.0)
         else:
             E_sp = E_prior[:, 0]
-            Y_sp = Y_hat[:, 0]
-            perr_sp = pred_err[:, 0]
-            eta01_bin = np.ones(n_bins, dtype=np.float64)
+            Y_sp = Y_hat[:, 0] if Y_hat is not None else None
+            eta01_bin = None
 
         # Match EVB <35 Hz PDM drift & Nyquist clearing on output spectrum
         E_sp_out = E_sp.copy()
@@ -918,51 +1043,24 @@ class DspFrontEnd:
         E_sp_out[1] = 0.0
         E_sp_out[self.cfg.num_freqs - 1] = 0.0
 
-        # Quantize powers to Q18 and spatial coherence to Q15 (matching C sk_afe)
-        pe_q18 = self._to_q18(E_sp.real ** 2 + E_sp.imag ** 2)
-        py_q18 = self._to_q18(Y_sp.real ** 2 + Y_sp.imag ** 2)
-        perr_q18 = self._to_q18(perr_sp)
-        eta_q15 = np.clip(np.round(eta01_bin * 32767.0), 0.0, 32767.0).astype(np.int16)
-
-        # Pool 256 bins -> 32 ERB bands in integer Q18/Q15
-        pe_erb_q18 = self.layout.pool_power_q18(pe_q18)
-        py_erb_q18 = self.layout.pool_power_q18(py_q18)
-        perr_erb_q18 = self.layout.pool_power_q18(perr_q18)
-        eta_erb_q15 = self.layout.pool_q15(eta_q15)
-
-        log_pe_erb = log2_u32_q8(pe_erb_q18, self.cfg.q18_shift)
-        log_py_erb = log2_u32_q8(py_erb_q18, self.cfg.q18_shift)
-        log_perr_erb = log2_u32_q8(perr_erb_q18, self.cfg.q18_shift)
-
-        # Causal frame-mean CMN tracker in Q8 (integer EMA)
-        frame_mean_q8 = int(np.sum(log_pe_erb, dtype=np.int64) // self.layout.num_bands)
-        if not self._cmn_init:
-            if int(np.max(pe_erb_q18)) > 0:
-                self._cmn_mu_q8 = frame_mean_q8
-                self._cmn_init = True
-        else:
-            a_q15 = self._cmn_alpha_q15
-            self._cmn_mu_q8 = int((a_q15 * self._cmn_mu_q8 + (32768 - a_q15) * frame_mean_q8 + 16384) >> 15)
-
-        erb_q8 = np.empty((self.layout.num_bands, 4), dtype=np.int16)
-        erb_q8[:, 0] = np.clip(log_pe_erb - self._cmn_mu_q8, FEAT_Q8_MIN, FEAT_Q8_MAX).astype(np.int16)
-        erb_q8[:, 1] = np.clip(log_py_erb - log_pe_erb, FEAT_Q8_MIN, FEAT_Q8_MAX).astype(np.int16)
-        erb_q8[:, 2] = np.clip(log_perr_erb - log_pe_erb, FEAT_Q8_MIN, FEAT_Q8_MAX).astype(np.int16)
-        erb_q8[:, 3] = ((eta_erb_q15.astype(np.int32) + 64) >> 7).astype(np.int16)
-
-        # 48-Bin low-frequency harmonic features (0..1468.75 Hz)
-        k_lf = self.layout.num_lf_bins
-        log_pe_lf = log2_u32_q8(pe_q18[:k_lf], self.cfg.q18_shift)
-        log_py_lf = log2_u32_q8(py_q18[:k_lf], self.cfg.q18_shift)
-        lf_q8 = np.empty((k_lf, 3), dtype=np.int16)
-        lf_q8[:, 0] = np.clip(log_pe_lf - self._cmn_mu_q8, FEAT_Q8_MIN, FEAT_Q8_MAX).astype(np.int16)
-        lf_q8[:, 1] = np.clip(log_py_lf - log_pe_lf, FEAT_Q8_MIN, FEAT_Q8_MAX).astype(np.int16)
-        lf_q8[:, 2] = ((eta_q15[:k_lf].astype(np.int32) + 64) >> 7).astype(np.int16)
+        erb_q8, lf_q8 = self.feature_extractor.extract_frame(
+            E_sp=E_sp,
+            Y_hat=Y_sp,
+            X_far=X_far,
+            eta_spatial=eta01_bin,
+        )
 
         linear_out = self.mic_stft.synthesize(E_sp_out)
         return erb_q8, lf_q8, E_sp_out.astype(np.complex64), linear_out
 
-    def process_clip(self, far: np.ndarray, mic_mch: np.ndarray, *, compensate_latency: bool = True) -> FrontEndClipOutput:
+    def process_clip(
+        self,
+        far: np.ndarray,
+        mic_mch: np.ndarray,
+        *,
+        compensate_latency: bool = True,
+        bypass_aec: bool = False,
+    ) -> FrontEndClipOutput:
         """Process a full clip hop-by-hop -> fixed-point features, linear spectra, and linear waveform."""
         f_arr = np.asarray(far, dtype=np.float64).reshape(-1)
         m_arr = np.asarray(mic_mch, dtype=np.float64)
@@ -991,6 +1089,7 @@ class DspFrontEnd:
                 f_pad[c * hop : (c + 1) * hop],
                 m_pad[c * hop : (c + 1) * hop],
                 flush=(compensate_latency and c == n_chunks),
+                bypass_aec=bypass_aec,
             )
             if c < n_chunks:
                 erbs.append(erb_q8)

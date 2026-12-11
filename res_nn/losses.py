@@ -1,4 +1,4 @@
-"""Fidelity-first telephony intelligibility loss (asymmetric compressed mag + modulation + LF + VAD)."""
+"""Fidelity-first telephony intelligibility loss (supports pre-compressed Q13 shards and raw mags)."""
 from __future__ import annotations
 
 from typing import Dict, Optional, Tuple
@@ -12,16 +12,7 @@ from .model import ModelOutput
 
 
 class IntelligibilityLoss(nn.Module):
-    """Composite loss tuned for human voice intelligibility in double-talk & nonlinear echo.
-
-    Components:
-      1. Asymmetric power-law compressed spectral magnitude loss (c = 0.3):
-         - 2.0x penalty on target speech attenuation during active speech frames (vad == 1)
-         - 2.0x penalty on echo/noise leakage during non-speech / pure-echo frames (vad == 0)
-      2. Temporal modulation L1 loss across speech frames (correlates with STOI intelligibility).
-      3. Low-frequency (<1.5 kHz, bins 2..47) fine harmonic contrast loss.
-      4. Auxiliary frame-level VAD BCE loss for the dynamic comfort floor gate.
-    """
+    """Composite loss tuned for human voice intelligibility in double-talk & nonlinear echo."""
 
     def __init__(self, train_cfg: Optional[TrainConfig] = None, model_cfg: Optional[ModelConfig] = None) -> None:
         super().__init__()
@@ -34,7 +25,7 @@ class IntelligibilityLoss(nn.Module):
         c_tgt: torch.Tensor,
         vad: torch.Tensor,
     ) -> torch.Tensor:
-        diff = c_tgt - c_hat  # > 0 means speech under-estimation (attenuation)
+        diff = c_tgt - c_hat  # > 0 means speech attenuation (under-estimation)
         is_sp = (vad > 0.5).unsqueeze(-1)
         w = torch.ones_like(diff)
         w = torch.where(is_sp & (diff > 0.0), torch.full_like(w, self.tcfg.speech_under_weight), w)
@@ -44,48 +35,72 @@ class IntelligibilityLoss(nn.Module):
     def forward(
         self,
         out: ModelOutput,
-        e_mag: torch.Tensor,
-        s_mag: torch.Tensor,
+        e_in: torch.Tensor,
+        s_in: torch.Tensor,
         vad: torch.Tensor,
+        *,
+        compressed_inputs: bool = False,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        """Compute loss from either pre-compressed ``(B, T, 254) |X|^0.3`` or raw ``(B, T, 257) |X|``."""
         eps = 1.0e-7
         p = float(self.tcfg.compress_exp)
+        g_act = out.g_final[:, :, 2:256]
 
-        # Evaluate on active bins 2..255 (DC, 31.25 Hz, Nyquist are intentionally cleared)
-        s_hat = out.g_final[:, :, 2:256] * e_mag[:, :, 2:256]
-        s_ref = s_mag[:, :, 2:256]
-
-        c_hat = torch.pow(s_hat + eps, p)
-        c_tgt = torch.pow(s_ref + eps, p)
+        if compressed_inputs or e_in.shape[-1] == 254:
+            # Exact algebraic identity: (g * e)^p == g^p * e^p (eliminates 2/3 of pow() calls)
+            c_hat = torch.pow(g_act.clamp_min(eps), p) * e_in
+            c_tgt = s_in
+        else:
+            s_hat = g_act * e_in[:, :, 2:256]
+            c_hat = torch.pow(s_hat + eps, p)
+            c_tgt = torch.pow(s_in[:, :, 2:256] + eps, p)
 
         loss_mag = self._asym_compressed_l1(c_hat, c_tgt, vad)
+        loss_l2 = F.mse_loss(c_hat, c_tgt)
 
-        # Low-frequency (<1.5 kHz, bins 2..47 -> slice 0..46 of active bins)
         lf_end = max(1, self.mcfg.num_lf_bins - 2)
         loss_lf = self._asym_compressed_l1(c_hat[:, :, :lf_end], c_tgt[:, :, :lf_end], vad)
 
-        # Temporal modulation consistency on active speech transitions
         if c_hat.shape[1] > 1:
             d_hat = c_hat[:, 1:, :] - c_hat[:, :-1, :]
             d_tgt = c_tgt[:, 1:, :] - c_tgt[:, :-1, :]
             sp_pair = torch.maximum(vad[:, 1:], vad[:, :-1]).unsqueeze(-1)
             loss_mod = torch.sum(sp_pair * torch.abs(d_hat - d_tgt)) / (torch.sum(sp_pair) * c_hat.shape[-1] + 1.0)
+            non_sp_pair = 1.0 - sp_pair
+            loss_smooth = torch.sum(non_sp_pair * torch.abs(g_act[:, 1:, :] - g_act[:, :-1, :])) / (
+                torch.sum(non_sp_pair) * g_act.shape[-1] + 1.0
+            )
         else:
             loss_mod = torch.zeros((), device=c_hat.device, dtype=c_hat.dtype)
+            loss_smooth = torch.zeros((), device=c_hat.device, dtype=c_hat.dtype)
 
         loss_vad = F.binary_cross_entropy_with_logits(out.p_speech_logit, vad)
 
         total = (
             loss_mag
+            + self.tcfg.l2_loss_weight * loss_l2
             + self.tcfg.lf_loss_weight * loss_lf
             + self.tcfg.mod_loss_weight * loss_mod
+            + self.tcfg.smooth_loss_weight * loss_smooth
             + self.tcfg.vad_loss_weight * loss_vad
         )
+
+        with torch.no_grad():
+            sp_mask = (vad > 0.5).to(g_act.dtype).unsqueeze(-1)
+            ns_mask = 1.0 - sp_mask
+            sp_den = torch.sum(sp_mask) * g_act.shape[-1]
+            ns_den = torch.sum(ns_mask) * g_act.shape[-1]
+            sp_ret = float((torch.sum(sp_mask * g_act) / sp_den).item()) if float(sp_den.item()) > 0.0 else 0.0
+            ns_gain = float((torch.sum(ns_mask * g_act) / ns_den).item()) if float(ns_den.item()) > 0.0 else 0.0
+            ns_supp_db = float(-20.0 * torch.log10(torch.tensor(ns_gain + 1.0e-5)).item()) if float(ns_den.item()) > 0.0 else 0.0
+
         parts = {
             "total": float(total.detach().item()),
             "mag": float(loss_mag.detach().item()),
             "lf": float(loss_lf.detach().item()),
             "mod": float(loss_mod.detach().item()),
             "vad": float(loss_vad.detach().item()),
+            "sp_ret": sp_ret,
+            "ns_supp_db": ns_supp_db,
         }
         return total, parts

@@ -14,7 +14,14 @@ if str(PKG_ROOT) not in sys.path:
 
 from res_nn.band_layout import Q15_ONE, build_erb_layout
 from res_nn.config import AudioDSPConfig
-from res_nn.dsp_frontend import DspFrontEnd, log2_u32_q8, synthesize_from_spectra
+from res_nn.dsp_frontend import (
+    DspFrontEnd,
+    UniversalResNNFeatureExtractor,
+    log2_u32_q8,
+    synthesize_from_spectra,
+)
+from res_nn.int_infer import PureIntResNNEmulator, extract_exported_weights
+from res_nn.model import ResNNDualPathGru
 
 
 class TestFrontendAndBands(unittest.TestCase):
@@ -112,6 +119,43 @@ class TestFrontendAndBands(unittest.TestCase):
             y_ref = np.concatenate(ref_blocks)[hop : hop + n]
             corr = float(np.corrcoef(out.linear_pcm[512:-512], y_ref[512:-512])[0, 1])
             self.assertGreater(corr, 0.9999)
+
+    def test_universal_feature_extractor_decoupled_and_scale_invariant(self) -> None:
+        rng = np.random.default_rng(314)
+        ext_a = UniversalResNNFeatureExtractor()
+        ext_b = UniversalResNNFeatureExtractor()
+        ext_uncorr = UniversalResNNFeatureExtractor()
+
+        # 1. Exact gain-scale invariance of gamma^2_EX (erb_q8[:, 2]) when X_far is scaled by 100x
+        #    and high coherence when E_sp contains correlated echo vs low when uncorrelated
+        for _ in range(25):
+            x_far = (rng.normal(0.0, 0.2, 257) + 1j * rng.normal(0.0, 0.2, 257)).astype(np.complex128)
+            e_corr = 0.3 * x_far + 0.01 * (rng.normal(0.0, 1.0, 257) + 1j * rng.normal(0.0, 1.0, 257))
+            e_uncorr = (rng.normal(0.0, 0.2, 257) + 1j * rng.normal(0.0, 0.2, 257)).astype(np.complex128)
+            erb_a, lf_a = ext_a.extract_frame(e_corr, Y_hat=None, X_far=x_far, eta_spatial=None)
+            erb_b, lf_b = ext_b.extract_frame(e_corr, Y_hat=None, X_far=100.0 * x_far, eta_spatial=None)
+            erb_u, _ = ext_uncorr.extract_frame(e_uncorr, Y_hat=None, X_far=x_far, eta_spatial=None)
+
+        np.testing.assert_array_equal(erb_a[:, 2], erb_b[:, 2])
+        self.assertGreater(float(np.mean(erb_a[:, 2])), 200.0)
+        self.assertLess(float(np.mean(erb_u[:, 2])), 80.0)
+
+        # 2. Black-box / 1-mic / no-AEC mode: Y_hat=None, X_far=None, eta_spatial=None
+        ext_bb = UniversalResNNFeatureExtractor()
+        e_only = (rng.normal(0.0, 0.1, 257) + 1j * rng.normal(0.0, 0.1, 257)).astype(np.complex128)
+        erb_bb, lf_bb = ext_bb.extract_frame(e_only, Y_hat=None, X_far=None, eta_spatial=None)
+        self.assertTrue(np.all(erb_bb[:, 2] == 0))
+        self.assertTrue(np.all(erb_bb[:, 3] == 128))
+        self.assertTrue(np.all(lf_bb[:, 2] == 128))
+
+        # Feeds cleanly into ResNNDualPathGru and PureIntResNNEmulator
+        model = ResNNDualPathGru()
+        model.eval()
+        model.set_qat(True, freeze_scales=True)
+        emu = PureIntResNNEmulator(extract_exported_weights(model))
+        g_q15, p_q15 = emu.step_frame(erb_bb, lf_bb)
+        self.assertEqual(g_q15.shape, (257,))
+        self.assertTrue(0 <= p_q15 <= 32767)
 
     def test_no_parent_bf_imports_in_package(self) -> None:
         pkg_dir = PKG_ROOT / "res_nn"

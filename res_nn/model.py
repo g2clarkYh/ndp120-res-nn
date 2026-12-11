@@ -1,8 +1,8 @@
-"""Dual-Path 32-ERB Subband + 48-Bin Low-Frequency Harmonic + Fullband GRU (~51K INT8 weights)."""
+"""Vectorized + TorchScript-fused Dual-Path 32-ERB Subband + 48-Bin LF Harmonic + Fullband GRU."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -12,27 +12,206 @@ import torch.nn.functional as F
 from .band_layout import ErbBandLayout, build_erb_layout
 from .config import AudioDSPConfig, ModelConfig
 from .quant import (
+    LUT_INTERVALS,
+    LUT_X_MAX_Q11,
     Q15_ONE,
     Q15_UNIT,
     SIGMOID_LUT_Q15_NP,
     QuantGRUCell,
     QuantLinear,
-    _ste_clamp,
     _ste_floor,
     _ste_round,
     lut_activation_q15,
 )
 
 
+@torch.jit.script
+def _jit_ste_round(x: torch.Tensor) -> torch.Tensor:
+    return x + (torch.round(x) - x).detach()
+
+
+@torch.jit.script
+def _jit_ste_floor(x: torch.Tensor) -> torch.Tensor:
+    return x + (torch.floor(x) - x).detach()
+
+
+@torch.jit.script
+def _jit_ste_clamp(x: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
+    return x + (torch.clamp(x, lo, hi) - x).detach()
+
+
+@torch.jit.script
+def _jit_lut_q15(x: torch.Tensor, lut_q15: torch.Tensor, is_sigmoid: bool) -> torch.Tensor:
+    smooth = torch.sigmoid(x) if is_sigmoid else torch.tanh(x)
+    x_q11 = torch.clamp(torch.round(x.detach() * 2048.0), -16384.0, 16384.0).to(torch.int64)
+    u = x_q11 + 16384
+    idx = torch.clamp(torch.div(u, 512, rounding_mode="floor"), 0, 63)
+    frac = u - idx * 512
+    y0 = lut_q15[idx].to(torch.int64)
+    y1 = lut_q15[idx + 1].to(torch.int64)
+    y_q15 = y0 + torch.div((y1 - y0) * frac + 256, 512, rounding_mode="floor")
+    y_f = y_q15.to(x.dtype) / 32768.0
+    return smooth + (y_f - smooth).detach()
+
+
+@torch.jit.script
+def _gru_scan_fp32(
+    gx_seq: torch.Tensor,
+    w_hh: torch.Tensor,
+    b_hh: torch.Tensor,
+    h0: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused C++ FP32 GRU recurrence over time (T, N, 3*H) -> (T, N, H), (N, H)."""
+    T = gx_seq.shape[0]
+    h = h0
+    hs: List[torch.Tensor] = []
+    for t in range(T):
+        gh = F.linear(h, w_hh, b_hh)
+        zx, rx, nx = gx_seq[t].chunk(3, dim=-1)
+        zh, rh, nh = gh.chunk(3, dim=-1)
+        z = torch.sigmoid(zx + zh)
+        r = torch.sigmoid(rx + rh)
+        n = torch.tanh(nx + r * nh)
+        h = n + z * (h - n)
+        hs.append(h)
+    return torch.stack(hs, dim=0), h
+
+
+@torch.jit.script
+def _gru_scan_qat(
+    gx_seq: torch.Tensor,
+    w_hh_int: torch.Tensor,
+    b_hh_int: torch.Tensor,
+    shift_div: float,
+    half: float,
+    h0: torch.Tensor,
+    sig_lut: torch.Tensor,
+    tanh_lut: torch.Tensor,
+    exact_int: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused C++ HiFi3-bit-exact QAT GRU recurrence over time (T, N, 3*H) -> (T, N, H), (N, H)."""
+    T = gx_seq.shape[0]
+    h = h0
+    hs: List[torch.Tensor] = []
+    for t in range(T):
+        h_int = _jit_ste_clamp(_jit_ste_round(h * 32768.0), -32768.0, 32767.0)
+        dot_h = F.linear(h_int, w_hh_int, None)
+        if exact_int:
+            gh_smooth = torch.clamp((dot_h + half) / shift_div + b_hh_int, -32768.0, 32767.0)
+            dot_exact = F.linear(h_int.detach().to(torch.float64), w_hh_int.detach().to(torch.float64), None)
+            gh_exact = torch.clamp(
+                torch.floor((dot_exact + half) / shift_div) + b_hh_int.detach().to(torch.float64),
+                -32768.0,
+                32767.0,
+            ).to(h.dtype)
+            gh_int = gh_smooth + (gh_exact - gh_smooth).detach()
+        else:
+            gh_int = _jit_ste_clamp(_jit_ste_floor((dot_h + half) / shift_div) + b_hh_int, -32768.0, 32767.0)
+        gh = gh_int / 2048.0
+
+        zx, rx, nx = gx_seq[t].chunk(3, dim=-1)
+        zh, rh, nh = gh.chunk(3, dim=-1)
+
+        z_pre = _jit_ste_clamp(_jit_ste_round((zx + zh) * 2048.0), -32768.0, 32767.0) / 2048.0
+        r_pre = _jit_ste_clamp(_jit_ste_round((rx + rh) * 2048.0), -32768.0, 32767.0) / 2048.0
+
+        z = _jit_lut_q15(z_pre, sig_lut, True)
+        r = _jit_lut_q15(r_pre, sig_lut, True)
+
+        r_q15 = _jit_ste_round(r * 32768.0)
+        nh_q11 = _jit_ste_round(nh * 2048.0)
+        if exact_int:
+            rh_smooth = (r_q15 * nh_q11 + 16384.0) / 32768.0
+            rh_exact = torch.div(
+                r_q15.detach().to(torch.int64) * nh_q11.detach().to(torch.int64) + 16384,
+                32768,
+                rounding_mode="floor",
+            ).to(h.dtype)
+            rh_q11 = rh_smooth + (rh_exact - rh_smooth).detach()
+        else:
+            rh_q11 = _jit_ste_floor((r_q15 * nh_q11 + 16384.0) / 32768.0)
+        nx_q11 = _jit_ste_round(nx * 2048.0)
+        n_pre = _jit_ste_clamp(nx_q11 + rh_q11, -32768.0, 32767.0) / 2048.0
+        n = _jit_lut_q15(n_pre, tanh_lut, False)
+
+        z_q15 = _jit_ste_round(z * 32768.0)
+        n_q15 = _jit_ste_round(n * 32768.0)
+        if exact_int:
+            hn_smooth = torch.clamp(n_q15 + (z_q15 * (h_int - n_q15) + 16384.0) / 32768.0, -32768.0, 32767.0)
+            n_i64 = n_q15.detach().to(torch.int64)
+            h_i64 = h_int.detach().to(torch.int64)
+            z_i64 = z_q15.detach().to(torch.int64)
+            hn_exact = torch.clamp(
+                n_i64 + torch.div(z_i64 * (h_i64 - n_i64) + 16384, 32768, rounding_mode="floor"),
+                -32768,
+                32767,
+            ).to(h.dtype)
+            h_new_q15 = hn_smooth + (hn_exact - hn_smooth).detach()
+        else:
+            h_new_q15 = _jit_ste_clamp(
+                n_q15 + _jit_ste_floor((z_q15 * (h_int - n_q15) + 16384.0) / 32768.0),
+                -32768.0,
+                32767.0,
+            )
+        h = h_new_q15 / 32768.0
+        hs.append(h)
+    return torch.stack(hs, dim=0), h
+
+
+@torch.jit.script
+def _smooth_p_bar_fp32(
+    p_sp: torch.Tensor,
+    p_bar0: torch.Tensor,
+    att: float,
+    rel: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    T = p_sp.shape[1]
+    p_bar = p_bar0
+    outs: List[torch.Tensor] = []
+    for t in range(T):
+        ps = p_sp[:, t]
+        alpha = torch.where(ps > p_bar, torch.full_like(p_bar, att), torch.full_like(p_bar, rel))
+        p_bar = alpha * p_bar + (1.0 - alpha) * ps
+        outs.append(p_bar)
+    return torch.stack(outs, dim=1), p_bar
+
+
+@torch.jit.script
+def _smooth_p_bar_qat(
+    p_sp: torch.Tensor,
+    p_bar0: torch.Tensor,
+    att: float,
+    rel: float,
+    att_q15: int,
+    rel_q15: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    T = p_sp.shape[1]
+    p_bar = p_bar0
+    outs: List[torch.Tensor] = []
+    for t in range(T):
+        ps = p_sp[:, t]
+        ps_q = torch.clamp(torch.round(ps.detach() * 32768.0), 0.0, 32767.0).to(torch.int64)
+        pb_q = torch.clamp(torch.round(p_bar.detach() * 32768.0), 0.0, 32767.0).to(torch.int64)
+        a_q = torch.where(ps_q > pb_q, torch.full_like(pb_q, att_q15), torch.full_like(pb_q, rel_q15))
+        pb_new = torch.div(a_q * pb_q + (32768 - a_q) * ps_q + 16384, 32768, rounding_mode="floor")
+        p_bar_q = pb_new.to(p_sp.dtype) / 32768.0
+
+        alpha = torch.where(ps > p_bar, torch.full_like(p_bar, att), torch.full_like(p_bar, rel))
+        p_bar_s = alpha * p_bar + (1.0 - alpha) * ps
+        p_bar = p_bar_s + (p_bar_q - p_bar_s).detach()
+        outs.append(p_bar)
+    return torch.stack(outs, dim=1), p_bar
+
+
 @dataclass
 class ModelOutput:
     """Outputs of Dual-Path RES-NN for training loss and waveform reconstruction."""
 
-    g_final: torch.Tensor       # (B, T, 257) final gain in [echo_floor, 1.0] (bins 0,1,256 zeroed)
-    g_raw: torch.Tensor         # (B, T, 257) raw gain before dynamic comfort floor
-    m_erb: torch.Tensor         # (B, T, 32) ERB envelope mask
-    m_lf: torch.Tensor          # (B, T, 48) low-frequency (<1.5 kHz) fine harmonic mask
-    p_speech: torch.Tensor      # (B, T) frame speech probability in [0, 1]
+    g_final: torch.Tensor         # (B, T, 257) final gain in [echo_floor, 1.0] (bins 0,1,256 zeroed)
+    g_raw: torch.Tensor           # (B, T, 257) raw gain before dynamic comfort floor
+    m_erb: torch.Tensor           # (B, T, 32) ERB envelope mask
+    m_lf: torch.Tensor            # (B, T, 48) low-frequency (<1.5 kHz) fine harmonic mask
+    p_speech: torch.Tensor        # (B, T) frame speech probability in [0, 1]
     p_speech_logit: torch.Tensor  # (B, T) raw logit for BCE loss
 
 
@@ -40,6 +219,7 @@ class ResNNDualPathGru(nn.Module):
     """NDP120 HiFi3-friendly Dual-Path Subband+Fullband GRU with 48-Bin LF Harmonic Refinement.
 
     Exact INT8 weight budget: 51,008 bytes (~49.81 KB); all layer dims are multiples of 4.
+    All non-recurrent layers execute as batched (B*T, ...) GEMMs; GRU recurrences run in C++ TorchScript.
     """
 
     def __init__(
@@ -54,7 +234,6 @@ class ResNNDualPathGru(nn.Module):
         self.layout = build_erb_layout(self.dcfg.sample_rate, self.dcfg.fft_size) if layout is None else layout
 
         m = self.mcfg
-        # Pathway A: 32-ERB shared subband encoder + intra-band GRU(16) + 4-group frequency projection
         self.sb_in = QuantLinear(m.sb_in_features, m.sb_hidden, in_q=m.input_q, out_q=m.act_q)
         self.sb_gru = QuantGRUCell(m.sb_hidden, m.sb_hidden, in_q=m.act_q, act_q=m.act_q)
         bands_per_grp = m.num_erb_bands // m.sb_groups
@@ -65,13 +244,9 @@ class ResNNDualPathGru(nn.Module):
             ]
         )
 
-        # Pathway B: 48-bin (<1.5 kHz) fine harmonic encoder
         self.lf_enc = QuantLinear(m.num_lf_bins * m.lf_in_features, m.lf_hidden, in_q=m.input_q, out_q=m.act_q)
-
-        # Full-band joint temporal core
         self.fb_gru = QuantGRUCell(m.fb_in_dim, m.fb_hidden, in_q=m.act_q, act_q=m.act_q)
 
-        # Dual mask heads + padded VAD/speech head
         self.erb_head = QuantLinear(m.erb_head_in_dim, m.num_erb_bands, in_q=m.act_q, out_q=m.act_q)
         self.lf_head = QuantLinear(m.lf_head_in_dim, m.num_lf_bins, in_q=m.act_q, out_q=m.act_q)
         self.vad_head = QuantLinear(m.fb_hidden, m.vad_head_out, in_q=m.state_q, out_q=m.act_q)
@@ -96,7 +271,6 @@ class ResNNDualPathGru(nn.Module):
                 mod.qat_enabled = bool(enabled)
 
     def count_int8_weight_bytes(self) -> Dict[str, int]:
-        """Count exact INT8 weight bytes and INT16 bias bytes for every QuantLinear layer."""
         w_bytes = 0
         b_bytes = 0
         per_layer: Dict[str, int] = {}
@@ -132,8 +306,59 @@ class ResNNDualPathGru(nn.Module):
         macs += self.vad_head.in_features * self.vad_head.out_features
         return int(macs)
 
+    def _run_gru_sequence(
+        self,
+        cell: QuantGRUCell,
+        x_seq: torch.Tensor,
+        h0: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Run ``cell`` over ``x_seq (T, N, in_dim)``: cuDNN fused GRU in FP32, TorchScript in QAT."""
+        if not self.qat_enabled:
+            hdim = cell.hidden_size
+            # QuantGRUCell stores gates as (z, r, n); PyTorch/cuDNN _VF.gru expects (r, z, n)
+            w_ih = torch.cat(
+                [cell.ih.weight[hdim : 2 * hdim], cell.ih.weight[:hdim], cell.ih.weight[2 * hdim :]], dim=0
+            ).contiguous()
+            w_hh = torch.cat(
+                [cell.hh.weight[hdim : 2 * hdim], cell.hh.weight[:hdim], cell.hh.weight[2 * hdim :]], dim=0
+            ).contiguous()
+            b_ih = torch.cat(
+                [cell.ih.bias[hdim : 2 * hdim], cell.ih.bias[:hdim], cell.ih.bias[2 * hdim :]], dim=0
+            ).contiguous()
+            b_hh = torch.cat(
+                [cell.hh.bias[hdim : 2 * hdim], cell.hh.bias[:hdim], cell.hh.bias[2 * hdim :]], dim=0
+            ).contiguous()
+            out_seq, h_last = torch._VF.gru(
+                x_seq.contiguous(),
+                h0.unsqueeze(0).contiguous(),
+                [w_ih, w_hh, b_ih, b_hh],
+                True,
+                1,
+                0.0,
+                False,
+                False,
+                False,
+            )
+            return out_seq, h_last.squeeze(0)
+
+        gx_seq = cell.ih(x_seq)  # single batched GEMM across all T frames
+        if cell.hh.training and not cell.hh.scale_frozen:
+            cell.hh.refresh_w_q()
+        wq = int(cell.hh.w_q.item())
+        rshift = cell.hh.in_q + wq - cell.hh.out_q
+        if rshift < 1:
+            wq = cell.hh.out_q - cell.hh.in_q + 1
+            cell.hh.w_q.fill_(wq)
+            rshift = 1
+        w_int = _jit_ste_clamp(_jit_ste_round(cell.hh.weight * float(1 << wq)), -127.0, 127.0)
+        b_int = _jit_ste_clamp(_jit_ste_round(cell.hh.bias * float(1 << cell.hh.out_q)), -32768.0, 32767.0)
+        shift_div = float(1 << rshift)
+        half = float(1 << (rshift - 1))
+        return _gru_scan_qat(
+            gx_seq, w_int, b_int, shift_div, half, h0, cell.sigmoid_lut, cell.tanh_lut, not self.training
+        )
+
     def _interpolate_erb(self, m_erb: torch.Tensor) -> torch.Tensor:
-        """Interpolate (B, T, 32) -> (B, T, 257) matching exact integer Q15 synthesis."""
         if not self.qat_enabled:
             return torch.matmul(m_erb, self.interp_mat_f32.t())
 
@@ -157,7 +382,7 @@ class ResNNDualPathGru(nn.Module):
         lf_q8: torch.Tensor,
         states: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[ModelOutput, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        """Forward pass over ``erb_q8 (B, T, 32, 4)`` and ``lf_q8 (B, T, 48, 3)`` (int16 Q8 as float32)."""
+        """Vectorized forward pass over ``erb_q8 (B, T, 32, 4)`` and ``lf_q8 (B, T, 48, 3)``."""
         bsz, seq_len, n_erb, _ = erb_q8.shape
         m = self.mcfg
         device = erb_q8.device
@@ -167,78 +392,62 @@ class ResNNDualPathGru(nn.Module):
         x_lf = lf_q8.reshape(bsz, seq_len, -1) / float(1 << m.input_q)
 
         if states is None:
-            h_sb = torch.zeros(bsz, n_erb, m.sb_hidden, device=device, dtype=dtype)
-            h_fb = torch.zeros(bsz, m.fb_hidden, device=device, dtype=dtype)
-            p_bar = torch.zeros(bsz, device=device, dtype=dtype)
+            h_sb0 = torch.zeros(bsz, n_erb, m.sb_hidden, device=device, dtype=dtype)
+            h_fb0 = torch.zeros(bsz, m.fb_hidden, device=device, dtype=dtype)
+            p_bar0 = torch.zeros(bsz, device=device, dtype=dtype)
         else:
-            h_sb, h_fb, p_bar = states
+            h_sb0, h_fb0, p_bar0 = states
 
-        m_erb_list = []
-        m_lf_list = []
-        p_sp_list = []
-        p_logit_list = []
-        p_bar_list = []
+        # 1. Pathway A: Batched sb_in across all (B, T, 32) + TorchScript sb_gru recurrence
+        sb_x = F.relu(self.sb_in(x_erb))  # (B, T, 32, 16)
+        sb_x_tn = sb_x.permute(1, 0, 2, 3).reshape(seq_len, bsz * n_erb, m.sb_hidden)
+        h_sb_tn, h_sb_last_flat = self._run_gru_sequence(
+            self.sb_gru, sb_x_tn, h_sb0.reshape(bsz * n_erb, m.sb_hidden)
+        )
+        h_sb_seq = h_sb_tn.reshape(seq_len, bsz, n_erb, m.sb_hidden).permute(1, 0, 2, 3)  # (B, T, 32, 16)
+        h_sb_last = h_sb_last_flat.reshape(bsz, n_erb, m.sb_hidden)
 
-        att_q15 = int(round(m.vad_attack_alpha * Q15_UNIT))
-        rel_q15 = int(round(m.vad_release_alpha * Q15_UNIT))
+        # Batched 4-group frequency projection across all (B, T) at once
+        sb_grp = h_sb_seq.reshape(bsz, seq_len, m.sb_groups, -1)
+        sb_proj = torch.cat(
+            [F.relu(grp_lin(sb_grp[:, :, g])) for g, grp_lin in enumerate(self.sb_proj_groups)],
+            dim=-1,
+        )  # (B, T, 64)
 
-        for t in range(seq_len):
-            # Pathway A: shared subband encoder + GRU across 32 ERB bands
-            sb_x = F.relu(self.sb_in(x_erb[:, t]))  # (B, 32, 16) Q11
-            h_sb = self.sb_gru(sb_x, h_sb)          # (B, 32, 16) Q15
-            sb_grp = h_sb.reshape(bsz, m.sb_groups, -1)
-            sb_proj_parts = [F.relu(grp_lin(sb_grp[:, g])) for g, grp_lin in enumerate(self.sb_proj_groups)]
-            sb_proj = torch.cat(sb_proj_parts, dim=-1)  # (B, 64) Q11
+        # 2. Pathway B: Batched 48-bin LF harmonic encoder across all (B, T) at once
+        lf_e = F.relu(self.lf_enc(x_lf))  # (B, T, 24)
 
-            # Pathway B: 48-bin LF harmonic encoder
-            lf_e = F.relu(self.lf_enc(x_lf[:, t]))      # (B, 24) Q11
+        # 3. Full-band joint GRU (batched ih + TorchScript hh recurrence)
+        fb_in = torch.cat([sb_proj, lf_e], dim=-1)  # (B, T, 88)
+        h_fb_tb, h_fb_last = self._run_gru_sequence(self.fb_gru, fb_in.transpose(0, 1), h_fb0)
+        h_fb_seq = h_fb_tb.transpose(0, 1)  # (B, T, 64)
 
-            # Joint full-band GRU
-            fb_in = torch.cat([sb_proj, lf_e], dim=-1)  # (B, 88) Q11
-            h_fb = self.fb_gru(fb_in, h_fb)             # (B, 64) Q15
+        # 4. Batched output heads across all (B, T) at once
+        if self.qat_enabled:
+            h_fb_q11 = _ste_floor((_ste_round(h_fb_seq * float(Q15_UNIT)) + 8.0) / 16.0) / 2048.0
+        else:
+            h_fb_q11 = h_fb_seq
 
-            # Quantize h_fb Q15 -> Q11 before skip-concat with Q11 projections
-            if self.qat_enabled:
-                h_fb_q11 = _ste_floor((_ste_round(h_fb * float(Q15_UNIT)) + 8.0) / 16.0) / 2048.0
-            else:
-                h_fb_q11 = h_fb
+        erb_logit = self.erb_head(torch.cat([h_fb_q11, sb_proj], dim=-1))  # (B, T, 32)
+        lf_logit = self.lf_head(torch.cat([h_fb_q11, lf_e], dim=-1))       # (B, T, 48)
+        vad_logit = self.vad_head(h_fb_seq)[:, :, 0]                       # (B, T)
 
-            erb_logit = self.erb_head(torch.cat([h_fb_q11, sb_proj], dim=-1))  # (B, 32) Q11
-            lf_logit = self.lf_head(torch.cat([h_fb_q11, lf_e], dim=-1))       # (B, 48) Q11
-            vad_logit_all = self.vad_head(h_fb)                                # (B, 4) Q11
-            vad_logit = vad_logit_all[:, 0]
+        m_erb = lut_activation_q15(erb_logit, self.sigmoid_lut, "sigmoid", self.qat_enabled)
+        m_lf = lut_activation_q15(lf_logit, self.sigmoid_lut, "sigmoid", self.qat_enabled)
+        p_speech = lut_activation_q15(vad_logit, self.sigmoid_lut, "sigmoid", self.qat_enabled)
 
-            m_erb_t = lut_activation_q15(erb_logit, self.sigmoid_lut, "sigmoid", self.qat_enabled)
-            m_lf_t = lut_activation_q15(lf_logit, self.sigmoid_lut, "sigmoid", self.qat_enabled)
-            p_sp_t = lut_activation_q15(vad_logit, self.sigmoid_lut, "sigmoid", self.qat_enabled)
+        # 5. Fast TorchScript p_bar smoother
+        if not self.qat_enabled:
+            p_bar_seq, p_bar_last = _smooth_p_bar_fp32(p_speech, p_bar0, m.vad_attack_alpha, m.vad_release_alpha)
+        else:
+            att_q15 = int(round(m.vad_attack_alpha * Q15_UNIT))
+            rel_q15 = int(round(m.vad_release_alpha * Q15_UNIT))
+            p_bar_seq, p_bar_last = _smooth_p_bar_qat(
+                p_speech, p_bar0, m.vad_attack_alpha, m.vad_release_alpha, att_q15, rel_q15
+            )
 
-            if not self.qat_enabled:
-                alpha = torch.where(p_sp_t > p_bar, torch.full_like(p_bar, m.vad_attack_alpha), torch.full_like(p_bar, m.vad_release_alpha))
-                p_bar = alpha * p_bar + (1.0 - alpha) * p_sp_t
-            else:
-                with torch.no_grad():
-                    ps_q = torch.clamp(torch.round(p_sp_t * float(Q15_UNIT)), 0, Q15_ONE).to(torch.int64)
-                    pb_q = torch.clamp(torch.round(p_bar * float(Q15_UNIT)), 0, Q15_ONE).to(torch.int64)
-                    a_q = torch.where(ps_q > pb_q, torch.full_like(pb_q, att_q15), torch.full_like(pb_q, rel_q15))
-                    pb_new = (a_q * pb_q + (Q15_UNIT - a_q) * ps_q + 16384) >> 15
-                    p_bar_q = pb_new.to(dtype) / float(Q15_UNIT)
-                alpha = torch.where(p_sp_t > p_bar, torch.full_like(p_bar, m.vad_attack_alpha), torch.full_like(p_bar, m.vad_release_alpha))
-                p_bar_s = alpha * p_bar + (1.0 - alpha) * p_sp_t
-                p_bar = p_bar_s + (p_bar_q - p_bar_s).detach()
-
-            m_erb_list.append(m_erb_t)
-            m_lf_list.append(m_lf_t)
-            p_sp_list.append(p_sp_t)
-            p_logit_list.append(vad_logit)
-            p_bar_list.append(p_bar)
-
-        m_erb = torch.stack(m_erb_list, dim=1)          # (B, T, 32)
-        m_lf = torch.stack(m_lf_list, dim=1)            # (B, T, 48)
-        p_speech = torch.stack(p_sp_list, dim=1)        # (B, T)
-        p_logit = torch.stack(p_logit_list, dim=1)      # (B, T)
-        p_bar_seq = torch.stack(p_bar_list, dim=1)      # (B, T)
-
-        g_env = self._interpolate_erb(m_erb)            # (B, T, 257)
+        # 6. ERB interpolation + LF harmonic refinement + speech-aware dynamic floor
+        g_env = self._interpolate_erb(m_erb)
         k_lf = m.num_lf_bins
         if not self.qat_enabled:
             g_lf = g_env[:, :, :k_lf] * m_lf
@@ -254,7 +463,6 @@ class ResNNDualPathGru(nn.Module):
         g_raw = torch.cat([g_lf, g_env[:, :, k_lf:]], dim=-1)
         g_raw = torch.where(self.interp_active[None, None, :], g_raw, torch.zeros_like(g_raw))
 
-        # Speech-aware dynamic comfort floor: -35 dB (pure echo/silence) -> -22 dB (near speech)
         g_lo_q = int(round(m.echo_floor_linear * Q15_UNIT))
         g_hi_q = int(round(m.speech_floor_linear * Q15_UNIT))
         if not self.qat_enabled:
@@ -279,6 +487,6 @@ class ResNNDualPathGru(nn.Module):
             m_erb=m_erb,
             m_lf=m_lf,
             p_speech=p_speech,
-            p_speech_logit=p_logit,
+            p_speech_logit=vad_logit,
         )
-        return out, (h_sb, h_fb, p_bar)
+        return out, (h_sb_last, h_fb_last, p_bar_last)

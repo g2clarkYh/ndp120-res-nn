@@ -1,4 +1,4 @@
-"""71 mm 2-Mic ShoeBox RIR + Nonlinear Loudspeaker Echo + 40 ms Early-Reflection Target Synthesizer."""
+"""Geometry-Decoupled 2-Mic ShoeBox RIR + Nonlinear Loudspeaker Echo + 40 ms Early-Reflection Target Synthesizer."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -29,6 +29,7 @@ class SynthClip:
     vad_label: np.ndarray    # (T,) uint8 frame-level near-end speech activity
     scenario: int            # 0=DT, 1=FarOnly, 2=NearNoise, 3=CleanNear
     delay_samples: int
+    mic_spacing_mm: float = 71.0
 
 
 def _apply_loudspeaker_nonlinearity(x: np.ndarray, rng: np.random.Generator, enable_nl: bool) -> np.ndarray:
@@ -231,8 +232,9 @@ def synthesize_clip_from_waveforms(
     dsp_cfg: Optional[AudioDSPConfig] = None,
     synth_cfg: Optional[SynthConfig] = None,
     scenario: Optional[int] = None,
+    single_mic: bool = False,
 ) -> SynthClip:
-    """Synthesize one 2-mic + far-end clip with 40 ms early-reflection clean target."""
+    """Synthesize one 2-mic (or 1-mic target) + far-end clip with 40 ms early-reflection clean target."""
     dcfg = AudioDSPConfig() if dsp_cfg is None else dsp_cfg
     scfg = SynthConfig() if synth_cfg is None else synth_cfg
     fs = dcfg.sample_rate
@@ -246,10 +248,15 @@ def synthesize_clip_from_waveforms(
         probs /= np.sum(probs)
         scenario = int(rng.choice(4, p=probs))
 
+    spacing_mm = (
+        float(scfg.mic_spacing_mm)
+        if scfg.mic_spacing_mm is not None
+        else float(rng.uniform(scfg.mic_spacing_min_mm, scfg.mic_spacing_max_mm))
+    )
     rirs = simulate_2mic_rirs(
         rng=rng,
         fs=fs,
-        spacing_mm=scfg.mic_spacing_mm,
+        spacing_mm=spacing_mm,
         rt60_range=(scfg.rt60_min_s, scfg.rt60_max_s),
         num_noise_sources=1,
     )
@@ -272,7 +279,10 @@ def synthesize_clip_from_waveforms(
         cur_rms = float(np.sqrt(np.mean(near_full * near_full)) + 1.0e-12)
         gain = near_rms / cur_rms
         near_2ch = near_full * gain
-        target_ds = 0.5 * (near_early_2ch[:, 0] + near_early_2ch[:, 1]) * gain
+        if single_mic:
+            target_ds = near_early_2ch[:, 0] * gain
+        else:
+            target_ds = 0.5 * (near_early_2ch[:, 0] + near_early_2ch[:, 1]) * gain
 
     # Far-end reference & nonlinear delayed echo
     far_ref = np.zeros(n_samples, dtype=np.float64)
@@ -333,6 +343,7 @@ def synthesize_clip_from_waveforms(
         vad_label=vad_label,
         scenario=scenario,
         delay_samples=delay_samples,
+        mic_spacing_mm=spacing_mm,
     )
 
 
@@ -341,6 +352,7 @@ def synthesize_clip_from_manifest(
     rng: np.random.Generator,
     dsp_cfg: Optional[AudioDSPConfig] = None,
     synth_cfg: Optional[SynthConfig] = None,
+    single_mic: bool = False,
 ) -> SynthClip:
     """Sample bilingual speech / noise / music from a manifest and synthesize one 2-mic clip."""
     dcfg = AudioDSPConfig() if dsp_cfg is None else dsp_cfg
@@ -378,4 +390,6 @@ def synthesize_clip_from_manifest(
     else:
         noise_dry = rng.normal(0.0, 0.1, size=int(dcfg.sample_rate * 4.0)).astype(np.float32)
 
-    return synthesize_clip_from_waveforms(near_dry, far_dry, noise_dry, rng, dsp_cfg=dcfg, synth_cfg=synth_cfg)
+    return synthesize_clip_from_waveforms(
+        near_dry, far_dry, noise_dry, rng, dsp_cfg=dcfg, synth_cfg=synth_cfg, single_mic=single_mic
+    )

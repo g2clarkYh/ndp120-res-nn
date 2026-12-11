@@ -25,6 +25,7 @@ def evaluate_wav_recording(
     ckpt_path: Optional[Path | str] = None,
     clean_ref_path: Optional[Path | str] = None,
     tdc_mode: str = "online",
+    bypass_aec: bool = False,
 ) -> Dict[str, Any]:
     """Process real 2-mic (+ optional far) WAV through Linear AFE, FP32 NN, and INT8 Pure-Integer NN."""
     dcfg = AudioDSPConfig()
@@ -51,11 +52,14 @@ def evaluate_wav_recording(
         clean_ref, _ = read_audio(clean_ref_path, target_sr=dcfg.sample_rate, mono=True)
 
     fe = DspFrontEnd(dsp_cfg=dcfg, tdc_mode=tdc_mode, num_mics=num_mics)
-    clip = fe.process_clip(far, mic_2ch, compensate_latency=True)
+    clip = fe.process_clip(far, mic_2ch, compensate_latency=True, bypass_aec=bypass_aec)
 
     model = ResNNDualPathGru(model_cfg=mcfg, dsp_cfg=dcfg)
     if ckpt_path is not None:
-        state = torch.load(ckpt_path, map_location="cpu")
+        try:
+            state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        except TypeError:
+            state = torch.load(ckpt_path, map_location="cpu")
         model.load_state_dict(state["model_state_dict"])
     model.eval()
 
@@ -115,6 +119,7 @@ def main() -> int:
     ap.add_argument("--clean-ref", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--tdc-mode", choices=("online", "fixed"), default="online")
+    ap.add_argument("--bypass-aec", action="store_true", help="Bypass linear AEC (evaluate NN directly on input WAV)")
     args = ap.parse_args()
 
     rep = evaluate_wav_recording(
@@ -124,6 +129,7 @@ def main() -> int:
         ckpt_path=args.ckpt,
         clean_ref_path=args.clean_ref,
         tdc_mode=args.tdc_mode,
+        bypass_aec=args.bypass_aec,
     )
     print(json.dumps(rep, indent=2))
     return 0

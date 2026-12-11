@@ -1,4 +1,4 @@
-"""Unit tests for 71 mm 2-mic nonlinear-echo synthesis and resumable .npz shard preprocessing."""
+"""Unit tests for geometry-decoupled 2-mic/1-mic nonlinear-echo synthesis and compressed .shd.zst shards."""
 from __future__ import annotations
 
 import json
@@ -16,7 +16,7 @@ if str(PKG_ROOT) not in sys.path:
 
 from res_nn.audio_io import write_wav_pcm16
 from res_nn.config import AudioDSPConfig, SynthConfig
-from res_nn.preprocess import ShardDataset, build_shards
+from res_nn.preprocess import ShardDataset, ShardWindowBatchSampler, benchmark_cpu_throughput, build_shards
 from res_nn.synthesizer import (
     SCENARIO_DOUBLE_TALK,
     SCENARIO_FAR_ONLY,
@@ -44,6 +44,18 @@ class TestSynthAndShards(unittest.TestCase):
         clip_fo = synthesize_clip_from_waveforms(near, far, noise, rng, synth_cfg=scfg, scenario=SCENARIO_FAR_ONLY)
         self.assertEqual(int(np.sum(clip_fo.vad_label)), 0)
         self.assertEqual(float(np.max(clip_fo.s_early_mag)), 0.0)
+
+        # Verify randomized mic spacing within [35, 120] mm and single_mic target mode
+        spacings = set()
+        for _ in range(4):
+            c_rand = synthesize_clip_from_waveforms(
+                near, far, noise, rng, synth_cfg=scfg, scenario=SCENARIO_DOUBLE_TALK, single_mic=True
+            )
+            self.assertGreaterEqual(c_rand.mic_spacing_mm, scfg.mic_spacing_min_mm)
+            self.assertLessEqual(c_rand.mic_spacing_mm, scfg.mic_spacing_max_mm)
+            self.assertGreater(int(np.sum(c_rand.vad_label)), 10)
+            spacings.add(round(c_rand.mic_spacing_mm, 3))
+        self.assertGreater(len(spacings), 1)
 
     def test_shard_build_resume_and_dataset_loader(self) -> None:
         rng = np.random.default_rng(7)
@@ -75,11 +87,16 @@ class TestSynthAndShards(unittest.TestCase):
 
             ds = ShardDataset(shard_dir)
             self.assertEqual(len(ds), 4)
+            sampler = ShardWindowBatchSampler(ds, batch_size=2, window_shards=1, shuffle=True, seed=1)
+            batches = list(sampler)
+            self.assertEqual(sorted(i for b in batches for i in b), [0, 1, 2, 3])
+            rep = benchmark_cpu_throughput(num_clips=2, workers=1)
+            self.assertGreater(rep["single_core_clips_per_sec"], 0.0)
             item = ds[0]
             self.assertEqual(tuple(item["erb_q8"].shape), (63, 32, 4))
             self.assertEqual(tuple(item["lf_q8"].shape), (63, 48, 3))
-            self.assertEqual(tuple(item["e_mag"].shape), (63, 257))
-            self.assertEqual(tuple(item["s_mag"].shape), (63, 257))
+            self.assertEqual(tuple(item["e_c"].shape), (63, 254))
+            self.assertEqual(tuple(item["s_c"].shape), (63, 254))
             self.assertEqual(tuple(item["vad"].shape), (63,))
 
 
