@@ -81,9 +81,18 @@
   3. **放宽 `nvme_mmap` 页缓存保底线**（[res_nn/preprocess.py](./res_nn/preprocess.py)）：
      - `MMAP_READ_MIN_FREE_RAM_BYTES` 从 `11 GiB` 降至 `6 GiB`，在 50 GB RAM 实例上多留 ~5 GB 热页缓存。
 
+### 四、预处理 `StagePacks->val` 卡顿修复（当前工作区修改）
+
+- **现象**：运行 [notebooks/01_colab_cpu_preprocess.ipynb](./notebooks/01_colab_cpu_preprocess.ipynb) Cell 5 时，`train` 分片已正常完成（`1125/1125`、`17.58 GB` `shards.tar`），但随后 `StagePacks->val: 0% 0/5` 长时间停滞。
+- **根因**：
+  - Cell 5 对 `train` 和 `val` 分别传了 `--stage-local /content/local_raw/train` 与 `/content/local_raw/val`，导致 `val` 阶段从 Google Drive FUSE **重新拷贝一遍**相同的几 GB `.pack.zip` 语料包（而 `shutil.copy2` 没有分块进度条，第一个大包拷完前 tqdm 一直显示 `0/5`）。
+- **更新**：
+  - [res_nn/preprocess.py](./res_nn/preprocess.py)：`stage_manifest_audio_to_local()` 优先从相邻 `/content/local_raw/*/packs` 硬链接/本地复用已缓存的 `.pack.zip`，并通过 `_copy_file_with_progress()` 原子临时文件 + 实时字节进度条替代阻塞的 `shutil.copy2`。
+  - [notebooks/01_colab_cpu_preprocess.ipynb](./notebooks/01_colab_cpu_preprocess.ipynb)：Cell 5 统一传入共享目录 `--stage-local /content/local_raw`（`manifest_train.json` 与 `manifest_val.json` 天然分文件存放），`val` 阶段不再重复从 Drive 拷贝共享语料包。
+
 ---
 
-### 四、验证记录
+### 五、验证记录
 
 - 使用 `/Users/czx/Hybrid_aec/.venv/bin/python` 运行 `tests/test_frontend_and_bands.py`、`tests/test_model_qat_and_export.py`、`tests/test_compression_and_autotune.py`：**29/29 单元测试通过**。
 - `fast_gru_scan_qat` 前向误差 `0.0`，反向梯度余弦相似度 `> 0.999`；CPU 上 `sb_gru` 单算子前+反向实测提速 **2.0×**（`179.9 ms -> 90.1 ms`）；Triton CUDA 内核在 Colab L4 运行时首次自检后启用。

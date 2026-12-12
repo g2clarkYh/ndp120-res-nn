@@ -646,8 +646,22 @@ def stage_manifest_audio_to_local(manifest_path: Path, local_raw_dir: Path) -> P
         for z_str in it_z:
             sp = Path(z_str)
             dp = pack_dst / sp.name
-            if not dp.exists() or dp.stat().st_size != sp.stat().st_size:
-                shutil.copy2(sp, dp)
+            exp_sz = int(sp.stat().st_size)
+            if not dp.exists() or int(dp.stat().st_size) != exp_sz:
+                # Reuse an already-staged copy in sibling local_raw/*/packs before touching Drive FUSE
+                local_src = sp
+                if local_raw.parent.is_dir():
+                    for cand in local_raw.parent.glob(f"*/packs/{sp.name}"):
+                        if cand.is_file() and cand != dp and int(cand.stat().st_size) == exp_sz:
+                            local_src = cand
+                            break
+                if local_src != sp:
+                    try:
+                        os.link(local_src, dp)
+                    except OSError:
+                        _copy_file_with_progress(local_src, dp, desc=f"CopyLocal->{sp.name}")
+                else:
+                    _copy_file_with_progress(sp, dp, desc=f"Stage->{sp.name}")
             zip_remap[z_str] = str(dp)
 
     plain_remap: Dict[str, str] = {}
