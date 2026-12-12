@@ -1177,10 +1177,15 @@ def _stream_loose_to_files(
         if pbar is not None:
             pbar.update(1)
 
+    def _load_and_evict(path: Path, s: int) -> Tuple[str, int, Dict[str, np.ndarray]]:
+        d = load_compressed_shard(path)
+        _evict_path_cache(path)
+        return path.name, s, d
+
     try:
         with ThreadPoolExecutor(max_workers=n_threads) as ex:
             for p, sz in entries:
-                pending.append(ex.submit(lambda path, s: (path.name, s, load_compressed_shard(path)), p, sz))
+                pending.append(ex.submit(_load_and_evict, p, sz))
                 if len(pending) >= max_inflight:
                     _drain_one()
             while pending:
@@ -1377,9 +1382,8 @@ class ChunkedMmapBatchLoader:
             for k in _BATCH_TENSOR_KEYS:
                 buf[k][pos : pos + ln].copy_(src[k][c0:c1])
             pos += ln
-        avail = _linux_avail_ram_bytes()
-        if avail is not None and avail < MMAP_READ_MIN_FREE_RAM_BYTES:
-            self.ds.evict_os_page_cache()
+        # Always drop clean mmap OS page cache after populating bounded RAM window so Colab cgroup RAM stays <5 GB
+        self.ds.evict_os_page_cache()
         return buf
 
     def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
