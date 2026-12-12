@@ -48,11 +48,6 @@ FEAT_Q8_HI = 4095.0               # +15.996 in Q8
 CUDA_GRAPH_WARMUP_STEPS = 3       # warms up cuBLAS handles, caching allocator, and lazy AdamW state buffers
 METRIC_KEYS = ("total", "mag", "lf", "mod", "vad", "sp_ret", "ns_supp_db")
 
-try:
-    from tqdm import tqdm
-except Exception:
-    tqdm = None
-
 
 def _seed_all(seed: int) -> None:
     random.seed(seed)
@@ -383,10 +378,6 @@ class QatCudaGraphStep:
                 cur_stream.wait_stream(self._capture_stream)
                 self._graph = graph
                 self._static_parts = parts
-                print(
-                    f"[cuda-graph] captured 250-step QAT forward+backward graph (bs={bsz}, T={seq_len}, frozen={key[2]})",
-                    flush=True,
-                )
             except Exception as exc:
                 self._disabled = True
                 _model_mod._DISABLE_SINGLE_STEP_COMPILE = False
@@ -412,7 +403,6 @@ def _run_epoch(
     scaler: Optional[Any] = None,
     ema: Optional[ModelEMA] = None,
     aug_prob: float = 0.0,
-    desc: str = "",
     qat_graph: Optional[QatCudaGraphStep] = None,
 ) -> Dict[str, float]:
     is_train = optimizer is not None
@@ -425,13 +415,12 @@ def _run_epoch(
     use_amp = device.type == "cuda" and amp_dtype_str in ("bf16", "fp16")
     torch_amp_dtype = torch.bfloat16 if amp_dtype_str == "bf16" else torch.float16
 
-    it = tqdm(loader, desc=desc, leave=False) if (tqdm is not None and len(loader) > 2) else loader
     grad_ctx = torch.enable_grad() if is_train else torch.no_grad()
     data_s = 0.0
     step_s = 0.0
     t_wait = time.perf_counter()
     with grad_ctx:
-        for batch in it:
+        for batch in loader:
             t_step = time.perf_counter()
             data_s += t_step - t_wait
             erb_q8 = _to_device_f32(batch["erb_q8"], device)
@@ -563,7 +552,6 @@ def _resolve_effective_dirs(
     max_tr, max_va = limits
     if not stage_nvme or local_cache_root is None:
         return train_dir, val_dir
-    print(f"[stage] mirroring compressed shards to local NVMe ({local_cache_root})...", flush=True)
     eff_tr = sync_shards_to_local_ssd(train_dir, local_cache_root / "train", max_shards=max_tr)
     eff_va = sync_shards_to_local_ssd(val_dir, local_cache_root / "val", max_shards=max_va)
     return eff_tr, eff_va
@@ -590,7 +578,6 @@ def _build_in_memory_loaders(
     val_ds = InMemoryShardDataset(eff_val_dir, max_shards=max_va, decode_threads=decode_threads)
     active_mode = "ram_preload"
     if device.type == "cuda" and can_preload_to_vram(total_ram_bytes, peak_vram_bytes, requested_mode):
-        print("[stage] moving compact int16/fp16 dataset tensors to GPU VRAM (zero PCIe H2D)...", flush=True)
         train_ds.to_device(device)
         val_ds.to_device(device)
         active_mode = "vram_preload"
@@ -612,7 +599,6 @@ def _build_mmap_loaders(
     max_tr, max_va = limits
     batch_size, seed, cpu_logical = loader_cfg
     decode_threads = min(8, max(1, cpu_logical))
-    print(f"[stage] building/opening flat NVMe mmap cache ({mmap_root})...", flush=True)
     train_ds = MmapShardDataset(train_dir, mmap_root / "mmap_train", max_shards=max_tr, decode_threads=decode_threads)
     val_ds = MmapShardDataset(val_dir, mmap_root / "mmap_val", max_shards=max_va, decode_threads=decode_threads)
     val_bs = min(batch_size, 128)
@@ -674,7 +660,7 @@ def run_training(
     hw = detect_hardware(local_scratch_path=local_cache_root)
     configure_hardware_backends(hw)
     device = torch.device(hw.device_type)
-    print(f"[hw-auto] {hw.summary()}", flush=True)
+    print(f"[hw]   {hw.summary()}", flush=True)
 
     out_root = Path(out_dir)
     ckpt_dir = out_root / "checkpoints"
@@ -701,12 +687,6 @@ def run_training(
         hw=hw,
         requested_mode=tcfg.cache_mode,
         local_cache_dir=local_cache_root,
-    )
-    idx_tag = "exact" if train_stats.get("exact", 1) else "sampled"
-    print(
-        f"[data]    train~{train_stats['num_clips']} val~{val_stats['num_clips']} clips ({idx_tag}) | "
-        f"disk={total_comp_bytes/1e6:.1f} MB ram_est={total_ram_bytes/1e6:.1f} MB | plan={base_storage_mode}",
-        flush=True,
     )
 
     model = ResNNDualPathGru(model_cfg=mcfg, dsp_cfg=dcfg).to(device)
@@ -739,11 +719,6 @@ def run_training(
     eff_fp32_lr = scale_lr_for_batch_size(tcfg.fp32_lr, batch_size)
     eff_qat_lr = scale_lr_for_batch_size(tcfg.qat_lr, batch_size)
     warmup_epochs = 2 if batch_size > 64 else 0
-    print(
-        f"[probe]   ok | batch_size={batch_size} peak_vram={peak_vram_bytes/1e6:.1f} MB | "
-        f"fp32_lr={eff_fp32_lr:.5f} (amp={hw.amp_dtype}) qat_lr={eff_qat_lr:.5f} (amp=fp32_exact) warmup={warmup_epochs}",
-        flush=True,
-    )
 
     num_workers = recommend_dataloader_workers(hw, base_storage_mode, requested_workers=tcfg.num_workers)
     if base_storage_mode == "nvme_mmap" and local_cache_root is not None:
@@ -784,11 +759,9 @@ def run_training(
             )
     eff_workers = 0 if storage_mode in ("ram_preload", "vram_preload", "nvme_mmap") else num_workers
 
-    counts = model.count_int8_weight_bytes()
     print(
-        f"[ready]   storage={storage_mode} workers={eff_workers} | "
-        f"INT8 weights={counts['total_weight_bytes']} B (rodata={counts['total_rodata_bytes']} B) "
-        f"MACs/frame={model.count_macs_per_frame()} train_clips={n_train_clips} val_clips={n_val_clips}",
+        f"[init] storage={storage_mode} bs={batch_size} clips={n_train_clips}/{n_val_clips} "
+        f"fp32_lr={eff_fp32_lr:.5f} qat_lr={eff_qat_lr:.5f}",
         flush=True,
     )
 
@@ -839,27 +812,26 @@ def run_training(
             tr = _run_epoch(
                 model, train_loader, criterion, device, opt, tcfg.grad_clip_norm,
                 amp_dtype_str=hw.amp_dtype, scaler=scaler, ema=ema_fp32, aug_prob=tcfg.aug_prob,
-                desc=f"FP32 {ep+1}/{tcfg.fp32_epochs}",
             )
             eval_model = ema_fp32.ema_model if ema_fp32 is not None else model
             if ema_fp32 is not None:
                 ema_fp32.sync_qat_mode(False, False)
             va = _run_epoch(
                 eval_model, val_loader, criterion, device, None, tcfg.grad_clip_norm,
-                amp_dtype_str=hw.amp_dtype, scaler=None, desc=f"Val {ep+1}",
+                amp_dtype_str=hw.amp_dtype, scaler=None,
             )
             sched.step()
             rec = {"phase": "fp32", "epoch": ep + 1, "train": tr, "val": va, "sec": round(time.time() - t0, 2)}
             history.append(rec)
-            print(
-                f"[FP32 ep {ep+1:02d}/{tcfg.fp32_epochs}] train={tr['total']:.4f} val={va['total']:.4f} "
-                f"sp_ret={va['sp_ret']:.3f} ns_supp={va['ns_supp_db']:.1f}dB "
-                f"({rec['sec']}s | data={tr['data_s']:.1f}s step={tr['step_s']:.1f}s)",
-                flush=True,
-            )
-            if va["total"] < best_fp32_val:
+            is_best = va["total"] < best_fp32_val
+            if is_best:
                 best_fp32_val = va["total"]
                 _save_best_ckpt(best_fp32_path, eval_model, "fp32", ep + 1, best_fp32_val)
+            print(
+                f"[FP32 {ep+1:02d}/{tcfg.fp32_epochs}] tr={tr['total']:.4f} va={va['total']:.4f} "
+                f"sp={va['sp_ret']:.3f} ns={va['ns_supp_db']:.1f}dB {rec['sec']}s{' *' if is_best else ''}",
+                flush=True,
+            )
             _save_resume_ckpt(
                 last_ckpt,
                 model,
@@ -933,7 +905,6 @@ def run_training(
                     model, train_loader, criterion, device, opt_q, tcfg.grad_clip_norm,
                     amp_dtype_str="none", scaler=None, ema=ema_qat,
                     aug_prob=(0.0 if is_frozen else tcfg.aug_prob),
-                    desc=f"QAT {ep+1}/{tcfg.qat_epochs}",
                     qat_graph=qat_graph,
                 )
                 eval_model = ema_qat.ema_model if ema_qat is not None else model
@@ -943,20 +914,20 @@ def run_training(
                     eval_model.set_qat(True, freeze_scales=is_frozen, exact_int=False)
                 va = _run_epoch(
                     eval_model, val_loader, criterion, device, None, tcfg.grad_clip_norm,
-                    amp_dtype_str="none", scaler=None, desc=f"QAT Val {ep+1}",
+                    amp_dtype_str="none", scaler=None,
                 )
                 sched_q.step()
                 rec = {"phase": "qat", "epoch": ep + 1, "train": tr, "val": va, "sec": round(time.time() - t0, 2)}
                 history.append(rec)
-                print(
-                    f"[QAT  ep {ep+1:02d}/{tcfg.qat_epochs}] train={tr['total']:.4f} val={va['total']:.4f} "
-                    f"sp_ret={va['sp_ret']:.3f} ns_supp={va['ns_supp_db']:.1f}dB "
-                    f"({rec['sec']}s | data={tr['data_s']:.1f}s step={tr['step_s']:.1f}s)",
-                    flush=True,
-                )
-                if va["total"] < best_qat_val:
+                is_best = va["total"] < best_qat_val
+                if is_best:
                     best_qat_val = va["total"]
                     _save_best_ckpt(best_qat_path, eval_model, "qat", ep + 1, best_qat_val)
+                print(
+                    f"[QAT  {ep+1:02d}/{tcfg.qat_epochs}] tr={tr['total']:.4f} va={va['total']:.4f} "
+                    f"sp={va['sp_ret']:.3f} ns={va['ns_supp_db']:.1f}dB {rec['sec']}s{' *' if is_best else ''}",
+                    flush=True,
+                )
                 _save_resume_ckpt(
                     last_ckpt,
                     model,
