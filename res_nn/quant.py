@@ -113,6 +113,7 @@ class QuantLinear(nn.Module):
         self.register_buffer("w_q", torch.zeros((), dtype=torch.int32))
         self.qat_enabled: bool = False
         self.scale_frozen: bool = False
+        self.exact_int: bool = True
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -151,11 +152,11 @@ class QuantLinear(nn.Module):
         w_int = _ste_clamp(_ste_round(self.weight * w_scale), -INT8_SYM_MAX, INT8_SYM_MAX)
         b_int = _ste_clamp(_ste_round(self.bias * out_scale), INT16_MIN, INT16_MAX)
 
-        # Fast pure-float32 STE during training; exact float64 53-bit integer dot product in eval()
+        # Fast pure-float32 STE during training or fast val; exact float64 53-bit integer dot product when exact_int=True
         dot_f = F.linear(x_int, w_int, None)
         shift_div = torch.exp2(rshift_t.to(x.dtype))
         half = 0.5 * shift_div
-        if self.training:
+        if self.training or not self.exact_int:
             y_int = _ste_clamp(_ste_floor((dot_f + half) / shift_div) + b_int, INT16_MIN, INT16_MAX)
         else:
             y_smooth = torch.clamp((dot_f + half) / shift_div + b_int, INT16_MIN, INT16_MAX)

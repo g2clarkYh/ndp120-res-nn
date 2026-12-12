@@ -66,6 +66,49 @@ class TestModelQatAndExport(unittest.TestCase):
         max_p_diff = int(np.max(np.abs(p_pt_q15 - p_int_q15.astype(np.int32))))
         self.assertLessEqual(max_g_diff, 2, f"QAT vs pure-int gain diff too large: {max_g_diff} LSB")
         self.assertLessEqual(max_p_diff, 2, f"QAT vs pure-int p_speech diff too large: {max_p_diff} LSB")
+        # Fast float32 QAT mode (used during training & per-epoch val) stays within <= 1 LSB of exact_int=True
+        model.set_qat(True, freeze_scales=True, exact_int=False)
+        with torch.no_grad():
+            out_fast, _ = model(
+                torch.from_numpy(erb_q8.astype(np.float32)).unsqueeze(0),
+                torch.from_numpy(lf_q8.astype(np.float32)).unsqueeze(0),
+            )
+        g_fast_q15 = np.round(out_fast.g_final[0].numpy() * float(Q15_UNIT)).astype(np.int32)
+        self.assertLessEqual(int(np.max(np.abs(g_pt_q15 - g_fast_q15))), 1)
+
+        # Verify fast_gru_scan_qat forward & backward gradients match reference QAT scan
+        from res_nn.model import _gru_scan_qat
+        from res_nn.qat_kernels import fast_gru_scan_qat
+        from res_nn.quant import INT8_SYM_MAX, INT16_MAX, INT16_MIN, Q11_SCALE, QuantGRUCell, _ste_clamp, _ste_round
+
+        cell = QuantGRUCell(16, 16)
+        cell.set_qat(True, freeze_scales=False)
+        x1 = torch.randn(16, 8, 16, requires_grad=True)
+        h0_1 = (torch.randn(8, 16) * 0.2).detach().requires_grad_(True)
+        wq_t, rshift_t = cell.hh._effective_q_tensors()
+        w_scale = torch.exp2(wq_t.float())
+        w1 = _ste_clamp(_ste_round(cell.hh.weight * w_scale), -INT8_SYM_MAX, INT8_SYM_MAX)
+        b1 = _ste_clamp(_ste_round(cell.hh.bias * float(1 << cell.hh.out_q)), INT16_MIN, INT16_MAX)
+        sd = torch.exp2(rshift_t.float())
+        y_ref, hl_ref = _gru_scan_qat(cell.ih(x1), (w1, b1, sd, 0.5 * sd), h0_1, (cell.sigmoid_lut, cell.tanh_lut), False)
+        (y_ref.sum() + hl_ref.sum()).backward()
+        g_ref = [x1.grad.clone(), h0_1.grad.clone(), cell.hh.weight.grad.clone(), cell.hh.bias.grad.clone()]
+
+        cell.zero_grad(set_to_none=True)
+        x2 = x1.detach().clone().requires_grad_(True)
+        h0_2 = h0_1.detach().clone().requires_grad_(True)
+        w2 = _ste_clamp(_ste_round(cell.hh.weight * w_scale), -INT8_SYM_MAX, INT8_SYM_MAX)
+        b2 = _ste_clamp(_ste_round(cell.hh.bias * float(1 << cell.hh.out_q)), INT16_MIN, INT16_MAX)
+        y_fast, hl_fast = fast_gru_scan_qat(
+            _ste_round(cell.ih(x2) * Q11_SCALE), w2, b2, sd, _ste_clamp(_ste_round(h0_2 * float(Q15_UNIT)), INT16_MIN, INT16_MAX)
+        )
+        (y_fast.sum() + hl_fast.sum()).backward()
+        g_fast = [x2.grad.clone(), h0_2.grad.clone(), cell.hh.weight.grad.clone(), cell.hh.bias.grad.clone()]
+
+        self.assertEqual(float((y_ref - y_fast).abs().max().item()), 0.0)
+        self.assertEqual(float((hl_ref - hl_fast).abs().max().item()), 0.0)
+        for ga, gb in zip(g_ref, g_fast):
+            self.assertGreater(float(torch.nn.functional.cosine_similarity(ga.reshape(1, -1), gb.reshape(1, -1)).item()), 0.999)
         # Bins 0, 1, 256 must always be zero
         self.assertTrue(np.all(g_int_q15[:, 0] == 0))
         self.assertTrue(np.all(g_int_q15[:, 1] == 0))

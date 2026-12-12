@@ -64,7 +64,7 @@ TAR_INFLIGHT_FACTOR = 2          # caps in-memory compressed blobs during shards
 TAR_COPY_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MB sequential copy buffer for Drive -> NVMe tar staging
 TAR_HDR_PEEK_BYTES = 4096        # sufficient to parse RSNNSHD1 JSON header (~300 B)
 MMAP_FLUSH_EVERY_SHARDS = 16     # flush & evict Linux page cache every ~400 MB so cgroup RAM stays < 2 GB
-MMAP_READ_MIN_FREE_RAM_BYTES = 11 * (1024 ** 3)  # keep >=11 GiB free System RAM while caching ~33 GiB mmap in RAM
+MMAP_READ_MIN_FREE_RAM_BYTES = 6 * (1024 ** 3)   # keep >=6 GiB free System RAM while caching hot mmap pages in RAM
 COLD_EXACT_SCAN_LIMIT = 16       # local directories with <=16 shards scan all headers directly (<5 ms)
 PROGRESS_BAR_MIN_ITEMS = 8       # show tqdm when reading/staging enough shards locally
 # Compact RAM layout in InMemoryShardDataset:

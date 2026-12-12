@@ -135,8 +135,8 @@ class ModelEMA:
         for b_ema, b in zip(self.ema_model.buffers(), model.buffers()):
             b_ema.copy_(b.detach())
 
-    def sync_qat_mode(self, qat_enabled: bool, freeze_scales: bool) -> None:
-        self.ema_model.set_qat(qat_enabled, freeze_scales=freeze_scales)
+    def sync_qat_mode(self, qat_enabled: bool, freeze_scales: bool, exact_int: bool = True) -> None:
+        self.ema_model.set_qat(qat_enabled, freeze_scales=freeze_scales, exact_int=exact_int)
         self.ema_model.eval()
 
 
@@ -889,7 +889,7 @@ def run_training(
             print(f"[QAT init] loaded best FP32 checkpoint (val={best_fp32_val:.4f})", flush=True)
 
         init_frozen = resuming_qat and (start_epoch >= freeze_at or bool(resume_state.get("scales_frozen", False)))
-        model.set_qat(True, freeze_scales=init_frozen)
+        model.set_qat(True, freeze_scales=init_frozen, exact_int=False)
         ema_qat = ModelEMA(model, decay=tcfg.ema_decay) if tcfg.ema_decay > 0.0 else None
         opt_q = _make_adamw(
             model.parameters(),
@@ -919,7 +919,7 @@ def run_training(
             for ep in range(start_epoch, tcfg.qat_epochs):
                 is_frozen = ep >= freeze_at
                 if is_frozen:
-                    model.set_qat(True, freeze_scales=True)
+                    model.set_qat(True, freeze_scales=True, exact_int=False)
                 t0 = time.time()
                 tr = _run_epoch(
                     model, train_loader, criterion, device, opt_q, tcfg.grad_clip_norm,
@@ -930,7 +930,9 @@ def run_training(
                 )
                 eval_model = ema_qat.ema_model if ema_qat is not None else model
                 if ema_qat is not None:
-                    ema_qat.sync_qat_mode(True, freeze_scales=is_frozen)
+                    ema_qat.sync_qat_mode(True, freeze_scales=is_frozen, exact_int=False)
+                else:
+                    eval_model.set_qat(True, freeze_scales=is_frozen, exact_int=False)
                 va = _run_epoch(
                     eval_model, val_loader, criterion, device, None, tcfg.grad_clip_norm,
                     amp_dtype_str="none", scaler=None, desc=f"QAT Val {ep+1}",

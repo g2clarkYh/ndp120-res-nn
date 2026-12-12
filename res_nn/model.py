@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 from .band_layout import ErbBandLayout, build_erb_layout
 from .config import AudioDSPConfig, ModelConfig
+from .qat_kernels import fast_gru_scan_qat
 from .quant import (
     INT8_SYM_MAX,
     INT16_MAX,
@@ -218,13 +219,32 @@ def _smooth_p_bar_qat(
     rel: float,
     att_q15: int,
     rel_q15: int,
+    exact_int: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     att_t = p_sp.new_full((), att)
     rel_t = p_sp.new_full((), rel)
-    att_q = p_sp.new_full((), att_q15, dtype=torch.int64)
-    rel_q = p_sp.new_full((), rel_q15, dtype=torch.int64)
     p_bar = p_bar0
     outs: List[torch.Tensor] = []
+
+    if not exact_int:
+        att_f = float(att_q15)
+        rel_f = float(rel_q15)
+        for t in range(p_sp.shape[1]):
+            ps = p_sp[:, t]
+            ps_q = torch.clamp(torch.round(ps.detach() * Q15_SCALE_F), 0.0, float(Q15_ONE))
+            pb_q = torch.clamp(torch.round(p_bar.detach() * Q15_SCALE_F), 0.0, float(Q15_ONE))
+            a_f = torch.where(ps_q > pb_q, att_f, rel_f)
+            pb_new = torch.floor((a_f * pb_q + (Q15_SCALE_F - a_f) * ps_q + Q15_HALF_UNIT) * (1.0 / Q15_SCALE_F))
+            p_bar_q = pb_new * (1.0 / Q15_SCALE_F)
+
+            alpha = torch.where(ps > p_bar, att_t, rel_t)
+            p_bar_s = alpha * p_bar + (1.0 - alpha) * ps
+            p_bar = p_bar_s + (p_bar_q - p_bar_s).detach()
+            outs.append(p_bar)
+        return torch.stack(outs, dim=1), p_bar
+
+    att_q = p_sp.new_full((), att_q15, dtype=torch.int64)
+    rel_q = p_sp.new_full((), rel_q15, dtype=torch.int64)
     for t in range(p_sp.shape[1]):
         ps = p_sp[:, t]
         ps_q = torch.clamp(torch.round(ps.detach() * Q15_SCALE_F), 0.0, float(Q15_ONE)).to(torch.int64)
@@ -295,13 +315,16 @@ class ResNNDualPathGru(nn.Module):
         self.register_buffer("interp_mat_f32", torch.from_numpy(self.layout.interp_mat_f32.astype(np.float32)))
 
         self.qat_enabled: bool = False
+        self.qat_exact_int: bool = True
 
-    def set_qat(self, enabled: bool, freeze_scales: bool = False) -> None:
+    def set_qat(self, enabled: bool, freeze_scales: bool = False, exact_int: bool = True) -> None:
         self.qat_enabled = bool(enabled)
+        self.qat_exact_int = bool(exact_int)
         for mod in self.modules():
             if isinstance(mod, QuantLinear):
                 mod.qat_enabled = bool(enabled)
                 mod.scale_frozen = bool(freeze_scales)
+                mod.exact_int = bool(exact_int)
                 if enabled and not freeze_scales:
                     mod.refresh_w_q()
             elif isinstance(mod, QuantGRUCell):
@@ -387,14 +410,18 @@ class ResNNDualPathGru(nn.Module):
         w_int = _ste_clamp(_ste_round(cell.hh.weight * w_scale), -INT8_SYM_MAX, INT8_SYM_MAX)
         b_int = _ste_clamp(_ste_round(cell.hh.bias * out_scale), INT16_MIN, INT16_MAX)
         shift_div = torch.exp2(rshift_t.to(x_seq.dtype))
-        half = 0.5 * shift_div
-        return _gru_scan_qat(
-            gx_seq,
-            (w_int, b_int, shift_div, half),
-            h0,
-            (cell.sigmoid_lut, cell.tanh_lut),
-            not self.training,
-        )
+        if not self.training and self.qat_exact_int:
+            half = 0.5 * shift_div
+            return _gru_scan_qat(
+                gx_seq,
+                (w_int, b_int, shift_div, half),
+                h0,
+                (cell.sigmoid_lut, cell.tanh_lut),
+                True,
+            )
+        gx_q11_seq = _ste_round(gx_seq * Q11_SCALE)
+        h0_int = _ste_clamp(_ste_round(h0 * Q15_SCALE_F), INT16_MIN, INT16_MAX)
+        return fast_gru_scan_qat(gx_q11_seq, w_int, b_int, shift_div, h0_int)
 
     def _interpolate_erb(self, m_erb: torch.Tensor) -> torch.Tensor:
         if not self.qat_enabled:
@@ -481,7 +508,13 @@ class ResNNDualPathGru(nn.Module):
             att_q15 = int(round(m.vad_attack_alpha * Q15_UNIT))
             rel_q15 = int(round(m.vad_release_alpha * Q15_UNIT))
             p_bar_seq, p_bar_last = _smooth_p_bar_qat(
-                p_speech, p_bar0, m.vad_attack_alpha, m.vad_release_alpha, att_q15, rel_q15
+                p_speech,
+                p_bar0,
+                m.vad_attack_alpha,
+                m.vad_release_alpha,
+                att_q15,
+                rel_q15,
+                exact_int=(not self.training and self.qat_exact_int),
             )
 
         # 6. ERB interpolation + LF harmonic refinement + speech-aware dynamic floor
