@@ -72,8 +72,9 @@ def lut_activation_q15(x: torch.Tensor, lut_q15: torch.Tensor, kind: str, qat: b
         u = x_q11 + LUT_X_MAX_Q11  # [0, 32768]
         idx = torch.clamp(u >> LUT_STEP_SHIFT, 0, LUT_INTERVALS - 1)
         frac = u - (idx << LUT_STEP_SHIFT)      # [0, 512]
-        y0 = lut_q15[idx].to(torch.int64)
-        y1 = lut_q15[idx + 1].to(torch.int64)
+        idx_flat = idx.reshape(-1)
+        y0 = lut_q15.gather(0, idx_flat).view_as(idx).to(torch.int64)
+        y1 = lut_q15.gather(0, idx_flat + 1).view_as(idx).to(torch.int64)
         y_q15 = y0 + (((y1 - y0) * frac + LUT_HALF_STEP) >> LUT_STEP_SHIFT)
         y_f = y_q15.to(x.dtype) / float(Q15_UNIT)
     return smooth + (y_f - smooth).detach()
@@ -161,12 +162,17 @@ class QuantLinear(nn.Module):
             with torch.no_grad():
                 shift_d = torch.exp2(rshift_t.to(torch.float64))
                 half_d = 0.5 * shift_d
-                dot_exact = F.linear(x_int.detach().double(), w_int.detach().double(), None)
-                y_exact = torch.clamp(
-                    torch.floor((dot_exact + half_d) / shift_d) + b_int.detach().double(),
-                    INT16_MIN,
-                    INT16_MAX,
-                ).to(x.dtype)
+                w_d = w_int.detach().double()
+                b_d = b_int.detach().double()
+                x_2d = x_int.detach().reshape(-1, self.in_features)
+                y_2d = torch.empty((x_2d.shape[0], self.out_features), device=x.device, dtype=x.dtype)
+                step = 65536
+                for s in range(0, x_2d.shape[0], step):
+                    e = min(s + step, x_2d.shape[0])
+                    blk = F.linear(x_2d[s:e].double(), w_d, None)
+                    blk.add_(half_d).div_(shift_d).floor_().add_(b_d).clamp_(INT16_MIN, INT16_MAX)
+                    y_2d[s:e] = blk.to(x.dtype)
+                y_exact = y_2d.reshape(dot_f.shape)
             y_int = y_smooth + (y_exact - y_smooth).detach()
         return y_int / out_scale
 

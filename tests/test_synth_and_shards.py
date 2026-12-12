@@ -20,11 +20,23 @@ from res_nn.preprocess import ShardDataset, ShardWindowBatchSampler, benchmark_c
 from res_nn.synthesizer import (
     SCENARIO_DOUBLE_TALK,
     SCENARIO_FAR_ONLY,
+    _compute_target_spec_and_vad,
     synthesize_clip_from_waveforms,
 )
 
 
 class TestSynthAndShards(unittest.TestCase):
+    def test_vad_scale_invariant_for_quiet_low_ser_target(self) -> None:
+        fs = 16000
+        t = np.arange(fs, dtype=np.float64) / fs
+        sig = 0.08 * np.sin(2.0 * math.pi * 440.0 * t) * ((t > 0.2) & (t < 0.8))
+        dcfg = AudioDSPConfig()
+        _, vad_ref = _compute_target_spec_and_vad(sig, dcfg, level_scale=1.0)
+        # Simulate global scale=0.05 (e.g., SER=-10 dB & target_lvl=-24 dBFS -> RMS ~ -48 dBFS)
+        _, vad_quiet = _compute_target_spec_and_vad(sig * 0.05, dcfg, level_scale=0.05)
+        self.assertGreater(int(np.sum(vad_ref)), 20)
+        np.testing.assert_array_equal(vad_quiet, vad_ref)
+
     def test_synthesizer_double_talk_and_far_only(self) -> None:
         rng = np.random.default_rng(123)
         fs = 16000

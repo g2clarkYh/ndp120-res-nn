@@ -48,11 +48,21 @@ def export_c_header(
     # Deterministic golden frame test vector via PureIntResNNEmulator
     rng = np.random.default_rng(golden_seed)
     g_erb = rng.integers(-1536, 1536, size=(m.num_erb_bands, m.sb_in_features), dtype=np.int16)
-    g_erb[:, 3] = rng.integers(0, 256, size=(m.num_erb_bands,), dtype=np.int16)
+    g_erb[:, 2] = rng.integers(0, 257, size=(m.num_erb_bands,), dtype=np.int16)
+    g_erb[:, 3] = rng.integers(0, 257, size=(m.num_erb_bands,), dtype=np.int16)
     g_lf = rng.integers(-1536, 1536, size=(m.num_lf_bins, m.lf_in_features), dtype=np.int16)
-    g_lf[:, 2] = rng.integers(0, 256, size=(m.num_lf_bins,), dtype=np.int16)
+    g_lf[:, 2] = rng.integers(0, 257, size=(m.num_lf_bins,), dtype=np.int16)
     emu = PureIntResNNEmulator(weights)
     g_gain_q15, g_p_speech_q15 = emu.step_frame(g_erb, g_lf)
+
+    # Compact CSR-packed triangular ERB analysis pooling weights matching layout.pool_lo/pool_hi
+    pool_w_off = [0]
+    pool_w_flat = []
+    for b in range(layout.num_bands):
+        lo_b = int(layout.pool_lo[b])
+        hi_b = int(layout.pool_hi[b])
+        pool_w_flat.extend(int(v) for v in layout.pool_w_q15[b, lo_b:hi_b])
+        pool_w_off.append(len(pool_w_flat))
 
     att_q15 = int(round(m.vad_attack_alpha * Q15_UNIT))
     rel_q15 = int(round(m.vad_release_alpha * Q15_UNIT))
@@ -88,9 +98,11 @@ def export_c_header(
         _fmt_array("int16_t", "sk_nn_sigmoid_lut_q15", SIGMOID_LUT_Q15_NP, cols=16),
         _fmt_array("int16_t", "sk_nn_tanh_lut_q15", TANH_LUT_Q15_NP, cols=16),
         "",
-        "/* 32-ERB sparse 2-band synthesis interpolation tables (bins 0..255; bins 0,1 zeroed) */",
-        _fmt_array("uint8_t", "sk_nn_erb_pool_lo", layout.pool_lo, cols=16),
-        _fmt_array("uint8_t", "sk_nn_erb_pool_hi", layout.pool_hi, cols=16),
+        "/* 32-ERB analysis pooling (uint16_t bounds [lo, hi) up to 256 + Q15 weights) & 2-band synthesis tables */",
+        _fmt_array("uint16_t", "sk_nn_erb_pool_lo", layout.pool_lo, cols=16),
+        _fmt_array("uint16_t", "sk_nn_erb_pool_hi", layout.pool_hi, cols=16),
+        _fmt_array("uint16_t", "sk_nn_erb_pool_w_off", pool_w_off, cols=16),
+        _fmt_array("int16_t", "sk_nn_erb_pool_w_q15", pool_w_flat, cols=16),
         _fmt_array("uint8_t", "sk_nn_erb_interp_idx0", layout.interp_idx0[:256], cols=16),
         _fmt_array("int16_t", "sk_nn_erb_interp_w0_q15", layout.interp_w0_q15[:256], cols=16),
         "",

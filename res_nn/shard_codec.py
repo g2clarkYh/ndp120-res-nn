@@ -195,11 +195,27 @@ def read_shard_header(path: Path | str) -> Dict[str, object]:
 
 def is_valid_shard_file(path: Path | str) -> bool:
     p = Path(path)
-    if not p.exists() or p.stat().st_size < 64:
+    if not p.exists():
+        return False
+    file_size = int(p.stat().st_size)
+    if file_size < 64:
         return False
     try:
-        hdr = read_shard_header(p)
-        return int(hdr.get("n_clips", 0)) > 0 and int(hdr.get("n_frames", 0)) > 0
+        if p.suffix.lower() == ".npz":
+            hdr = read_shard_header(p)
+            return int(hdr.get("n_clips", 0)) > 0 and int(hdr.get("n_frames", 0)) > 0
+        with open(p, "rb") as f:
+            magic = f.read(8)
+            if magic != SHARD_MAGIC:
+                return False
+            hdr_len = struct.unpack("<I", f.read(4))[0]
+            hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+        if int(hdr.get("n_clips", 0)) <= 0 or int(hdr.get("n_frames", 0)) <= 0:
+            return False
+        comp_bytes = hdr.get("compressed_bytes")
+        if comp_bytes is not None and file_size != 12 + hdr_len + int(comp_bytes):
+            return False
+        return True
     except Exception:
         return False
 

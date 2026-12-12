@@ -167,7 +167,7 @@ def _augment_batch_gpu(
 
     # Static torch.where avoids GPU->CPU sync & dynamic indexing during CUDA Graph capture
     sp_drop = torch.rand((bsz, 1, 1), device=device) < AUG_SPATIAL_DROP_PROB
-    neutral = torch.tensor(NEUTRAL_COH_Q8, device=device, dtype=dtype)
+    neutral = erb.new_full((), NEUTRAL_COH_Q8)
     erb[:, :, :, 3] = torch.where(sp_drop, neutral, erb[:, :, :, 3])
     lf[:, :, :, 2] = torch.where(sp_drop, neutral, lf[:, :, :, 2])
     return erb, lf
@@ -282,7 +282,7 @@ class CudaStreamPrefetcher:
 
 
 class QatCudaGraphStep:
-    """Captures full-size static-shape Phase 2 QAT training steps into a single CUDAGraph replay."""
+    """Captures full-size static-shape Phase 2 QAT forward+backward into a single CUDAGraph replay."""
 
     def __init__(
         self,
@@ -301,6 +301,7 @@ class QatCudaGraphStep:
         self._eager_count: int = 0
         self._disabled: bool = False
         self._graph: Optional[Any] = None
+        self._capture_stream: Optional[Any] = None
         self._static_in: Optional[tuple] = None
         self._static_parts: Optional[Dict[str, object]] = None
 
@@ -311,6 +312,23 @@ class QatCudaGraphStep:
         self._static_in = None
         self._static_parts = None
 
+    def _forward_backward_static(self, aug_prob: float) -> Dict[str, object]:
+        assert self._static_in is not None
+        s_erb, s_lf, s_ec, s_sc, s_vad = self._static_in
+        if aug_prob > 0.0:
+            s_erb, s_lf = _augment_batch_gpu(s_erb, s_lf, aug_prob)
+        self.optimizer.zero_grad(set_to_none=False)
+        out, _ = self.model(s_erb, s_lf)
+        loss, parts = self.criterion(out, s_ec, s_sc, s_vad, compressed_inputs=True, return_tensors=True)
+        loss.backward()
+        return parts
+
+    def _finish_opt_step(self, ema: Optional[ModelEMA]) -> None:
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+        self.optimizer.step()
+        if ema is not None:
+            ema.update(self.model)
+
     def _eager_step(self, tensors: tuple, aug_prob: float) -> Dict[str, object]:
         erb_q8, lf_q8, e_c, s_c, vad = tensors
         if aug_prob > 0.0:
@@ -319,64 +337,67 @@ class QatCudaGraphStep:
         out, _ = self.model(erb_q8, lf_q8)
         loss, parts = self.criterion(out, e_c, s_c, vad, compressed_inputs=True, return_tensors=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
-        self.optimizer.step()
         return parts
 
-    def _capture(self, tensors: tuple, aug_prob: float) -> None:
-        s_in = tuple(t.clone() for t in tensors)
-        self._static_in = s_in
-        torch.cuda.synchronize(s_in[0].device)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            s_erb, s_lf, s_ec, s_sc, s_vad = s_in
-            if aug_prob > 0.0:
-                s_erb, s_lf = _augment_batch_gpu(s_erb, s_lf, aug_prob)
-            self.optimizer.zero_grad(set_to_none=False)
-            out, _ = self.model(s_erb, s_lf)
-            loss, parts = self.criterion(out, s_ec, s_sc, s_vad, compressed_inputs=True, return_tensors=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
-            self.optimizer.step()
-        self._graph = graph
-        self._static_parts = parts
-
     def run_step(self, tensors: tuple, aug_prob: float, ema: Optional[ModelEMA]) -> Dict[str, object]:
+        from . import model as _model_mod
+
         bsz, seq_len = int(tensors[0].shape[0]), int(tensors[0].shape[1])
         if self._disabled or bsz != self.target_bs:
             parts = self._eager_step(tensors, aug_prob)
-            if ema is not None:
-                ema.update(self.model)
+            self._finish_opt_step(ema)
             return parts
+
+        _model_mod._DISABLE_SINGLE_STEP_COMPILE = True
+        dev = tensors[0].device
+        if self._capture_stream is None:
+            self._capture_stream = torch.cuda.Stream(device=dev)
 
         key = (bsz, seq_len, bool(self.model.fb_gru.hh.scale_frozen), round(float(aug_prob), 4))
         if key != self._key:
             self._reset(key)
 
+        if self._static_in is None:
+            self._static_in = tuple(t.clone() for t in tensors)
+        else:
+            for dst, src in zip(self._static_in, tensors):
+                dst.copy_(src)
+
+        cur_stream = torch.cuda.current_stream(dev)
         if self._graph is None and self._eager_count < CUDA_GRAPH_WARMUP_STEPS:
             self._eager_count += 1
-            parts = self._eager_step(tensors, aug_prob)
-            if ema is not None:
-                ema.update(self.model)
+            self._capture_stream.wait_stream(cur_stream)
+            with torch.cuda.stream(self._capture_stream):
+                parts = self._forward_backward_static(aug_prob)
+            cur_stream.wait_stream(self._capture_stream)
+            self._finish_opt_step(ema)
             return parts
 
         if self._graph is None:
             try:
-                self._capture(tensors, aug_prob)
+                self._capture_stream.wait_stream(cur_stream)
+                torch.cuda.synchronize(dev)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=self._capture_stream):
+                    parts = self._forward_backward_static(aug_prob)
+                cur_stream.wait_stream(self._capture_stream)
+                self._graph = graph
+                self._static_parts = parts
+                print(
+                    f"[cuda-graph] captured 250-step QAT forward+backward graph (bs={bsz}, T={seq_len}, frozen={key[2]})",
+                    flush=True,
+                )
             except Exception as exc:
                 self._disabled = True
+                _model_mod._DISABLE_SINGLE_STEP_COMPILE = False
                 print(f"[cuda-graph] disabled (fallback to eager): {exc}", flush=True)
                 parts = self._eager_step(tensors, aug_prob)
-                if ema is not None:
-                    ema.update(self.model)
+                self._finish_opt_step(ema)
                 return parts
 
-        assert self._static_in is not None and self._static_parts is not None
-        for dst, src in zip(self._static_in, tensors):
-            dst.copy_(src)
+        assert self._static_parts is not None
         self._graph.replay()
-        if ema is not None:
-            ema.update(self.model)
+        self._finish_opt_step(ema)
         return self._static_parts
 
 
@@ -574,8 +595,9 @@ def _build_in_memory_loaders(
         val_ds.to_device(device)
         active_mode = "vram_preload"
     is_vram = active_mode == "vram_preload"
+    val_bs = min(batch_size, 128)
     tr_loader = _wrap_prefetch(FastTensorBatchLoader(train_ds, batch_size=batch_size, shuffle=True), device, is_vram)
-    va_loader = _wrap_prefetch(FastTensorBatchLoader(val_ds, batch_size=batch_size, shuffle=False), device, is_vram)
+    va_loader = _wrap_prefetch(FastTensorBatchLoader(val_ds, batch_size=val_bs, shuffle=False), device, is_vram)
     return len(train_ds), len(val_ds), tr_loader, va_loader, active_mode
 
 
@@ -593,11 +615,12 @@ def _build_mmap_loaders(
     print(f"[stage] building/opening flat NVMe mmap cache ({mmap_root})...", flush=True)
     train_ds = MmapShardDataset(train_dir, mmap_root / "mmap_train", max_shards=max_tr, decode_threads=decode_threads)
     val_ds = MmapShardDataset(val_dir, mmap_root / "mmap_val", max_shards=max_va, decode_threads=decode_threads)
+    val_bs = min(batch_size, 128)
     tr_loader = _wrap_prefetch(
         ChunkedMmapBatchLoader(train_ds, batch_size=batch_size, shuffle=True, seed=seed), device, False
     )
     va_loader = _wrap_prefetch(
-        ChunkedMmapBatchLoader(val_ds, batch_size=batch_size, shuffle=False, seed=seed), device, False
+        ChunkedMmapBatchLoader(val_ds, batch_size=val_bs, shuffle=False, seed=seed), device, False
     )
     return len(train_ds), len(val_ds), tr_loader, va_loader, "nvme_mmap"
 
@@ -613,11 +636,12 @@ def _build_ring_loaders(
     max_tr, max_va = limits
     batch_size, num_workers, seed = loader_cfg
     decode_threads = max(1, num_workers)
+    val_bs = min(batch_size, 128)
     tr_raw = ShardRingBatchLoader(
         eff_train_dir, batch_size=batch_size, shuffle=True, seed=seed, decode_threads=decode_threads, max_shards=max_tr
     )
     va_raw = ShardRingBatchLoader(
-        eff_val_dir, batch_size=batch_size, shuffle=False, seed=seed, decode_threads=decode_threads, max_shards=max_va
+        eff_val_dir, batch_size=val_bs, shuffle=False, seed=seed, decode_threads=decode_threads, max_shards=max_va
     )
     tr_loader = _wrap_prefetch(tr_raw, device, False)
     va_loader = _wrap_prefetch(va_raw, device, False)
@@ -680,7 +704,8 @@ def run_training(
     model = ResNNDualPathGru(model_cfg=mcfg, dsp_cfg=dcfg).to(device)
     criterion = IntelligibilityLoss(train_cfg=tcfg, model_cfg=mcfg).to(device)
 
-    # Fail-fast dual-phase (FP32+AMP & QAT) operator + VRAM probe BEFORE loading shards
+    # Fail-fast operator + VRAM probe BEFORE loading shards (skips QAT probe when qat_epochs == 0)
+    probe_qat = tcfg.qat_epochs > 0
     if tcfg.batch_size <= 0:
         batch_size, peak_vram_bytes = probe_batch_and_vram(
             model=model,
@@ -688,6 +713,7 @@ def run_training(
             seq_len=int(train_stats["seq_len"]),
             num_train_clips=int(train_stats["num_clips"]),
             hw=hw,
+            probe_qat=probe_qat,
         )
     else:
         batch_size = max(1, int(tcfg.batch_size))
@@ -699,6 +725,7 @@ def run_training(
             hw=hw,
             min_bs=batch_size,
             max_bs=batch_size,
+            probe_qat=probe_qat,
         )
 
     eff_fp32_lr = scale_lr_for_batch_size(tcfg.fp32_lr, batch_size)
@@ -843,8 +870,17 @@ def run_training(
         start_epoch = 0
         resume_state = None
 
+    # If FP32 is skipped (e.g. deferred QAT run with --fp32-epochs 0 after verifying best_fp32.pt),
+    # transition cleanly from a finished FP32 resume checkpoint into QAT epoch 0.
+    if start_phase == "fp32" and tcfg.fp32_epochs <= 0:
+        start_phase = "qat"
+        start_epoch = 0
+        resume_state = None
+
     # Phase 2: HiFi3 INT8/INT16 QAT fine-tuning (STRICT float32 — no bf16/fp16 AMP so Q15 STE is bit-exact)
     if tcfg.qat_epochs > 0:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         freeze_at = max(1, int(round(tcfg.qat_epochs * 0.70)))
         resuming_qat = resume_state is not None and str(resume_state.get("phase", "")) == "qat" and start_epoch > 0
         if start_epoch == 0 and best_fp32_path.exists():
@@ -876,66 +912,81 @@ def run_training(
             else None
         )
 
-        for ep in range(start_epoch, tcfg.qat_epochs):
-            is_frozen = ep >= freeze_at
-            if is_frozen:
-                model.set_qat(True, freeze_scales=True)
-            t0 = time.time()
-            tr = _run_epoch(
-                model, train_loader, criterion, device, opt_q, tcfg.grad_clip_norm,
-                amp_dtype_str="none", scaler=None, ema=ema_qat,
-                aug_prob=(0.0 if is_frozen else tcfg.aug_prob),
-                desc=f"QAT {ep+1}/{tcfg.qat_epochs}",
-                qat_graph=qat_graph,
-            )
-            eval_model = ema_qat.ema_model if ema_qat is not None else model
-            if ema_qat is not None:
-                ema_qat.sync_qat_mode(True, freeze_scales=is_frozen)
-            va = _run_epoch(
-                eval_model, val_loader, criterion, device, None, tcfg.grad_clip_norm,
-                amp_dtype_str="none", scaler=None, desc=f"QAT Val {ep+1}",
-            )
-            sched_q.step()
-            rec = {"phase": "qat", "epoch": ep + 1, "train": tr, "val": va, "sec": round(time.time() - t0, 2)}
-            history.append(rec)
-            print(
-                f"[QAT  ep {ep+1:02d}/{tcfg.qat_epochs}] train={tr['total']:.4f} val={va['total']:.4f} "
-                f"sp_ret={va['sp_ret']:.3f} ns_supp={va['ns_supp_db']:.1f}dB "
-                f"({rec['sec']}s | data={tr['data_s']:.1f}s step={tr['step_s']:.1f}s)",
-                flush=True,
-            )
-            if va["total"] < best_qat_val:
-                best_qat_val = va["total"]
-                _save_best_ckpt(best_qat_path, eval_model, "qat", ep + 1, best_qat_val)
-            _save_resume_ckpt(
-                last_ckpt,
-                model,
-                opt_q,
-                ema_qat,
-                {
-                    "phase": "qat",
-                    "epoch": ep + 1,
-                    "scales_frozen": is_frozen,
-                    "best_fp32_val": best_fp32_val,
-                    "best_qat_val": best_qat_val,
-                    "history": history,
-                },
-            )
+        from . import model as _model_mod
 
-    # Export C header from best QAT checkpoint (preserving exact frozen w_q from checkpoint)
-    if best_qat_path.exists():
-        qat_state = _load_ckpt_file(best_qat_path, map_location="cpu")
-        model.cpu()
-        model.load_state_dict(qat_state["model_state_dict"])
-        model.set_qat(True, freeze_scales=True)
+        prev_disable_compile = _model_mod._DISABLE_SINGLE_STEP_COMPILE
+        try:
+            for ep in range(start_epoch, tcfg.qat_epochs):
+                is_frozen = ep >= freeze_at
+                if is_frozen:
+                    model.set_qat(True, freeze_scales=True)
+                t0 = time.time()
+                tr = _run_epoch(
+                    model, train_loader, criterion, device, opt_q, tcfg.grad_clip_norm,
+                    amp_dtype_str="none", scaler=None, ema=ema_qat,
+                    aug_prob=(0.0 if is_frozen else tcfg.aug_prob),
+                    desc=f"QAT {ep+1}/{tcfg.qat_epochs}",
+                    qat_graph=qat_graph,
+                )
+                eval_model = ema_qat.ema_model if ema_qat is not None else model
+                if ema_qat is not None:
+                    ema_qat.sync_qat_mode(True, freeze_scales=is_frozen)
+                va = _run_epoch(
+                    eval_model, val_loader, criterion, device, None, tcfg.grad_clip_norm,
+                    amp_dtype_str="none", scaler=None, desc=f"QAT Val {ep+1}",
+                )
+                sched_q.step()
+                rec = {"phase": "qat", "epoch": ep + 1, "train": tr, "val": va, "sec": round(time.time() - t0, 2)}
+                history.append(rec)
+                print(
+                    f"[QAT  ep {ep+1:02d}/{tcfg.qat_epochs}] train={tr['total']:.4f} val={va['total']:.4f} "
+                    f"sp_ret={va['sp_ret']:.3f} ns_supp={va['ns_supp_db']:.1f}dB "
+                    f"({rec['sec']}s | data={tr['data_s']:.1f}s step={tr['step_s']:.1f}s)",
+                    flush=True,
+                )
+                if va["total"] < best_qat_val:
+                    best_qat_val = va["total"]
+                    _save_best_ckpt(best_qat_path, eval_model, "qat", ep + 1, best_qat_val)
+                _save_resume_ckpt(
+                    last_ckpt,
+                    model,
+                    opt_q,
+                    ema_qat,
+                    {
+                        "phase": "qat",
+                        "epoch": ep + 1,
+                        "scales_frozen": is_frozen,
+                        "best_fp32_val": best_fp32_val,
+                        "best_qat_val": best_qat_val,
+                        "history": history,
+                    },
+                )
+        finally:
+            _model_mod._DISABLE_SINGLE_STEP_COMPILE = prev_disable_compile
+
+    header_path: Optional[Path] = None
+    if tcfg.export_c:
+        # Export C header from best QAT checkpoint (preserving frozen w_q), or calibrate scales from FP32 if QAT skipped
+        if best_qat_path.exists():
+            qat_state = _load_ckpt_file(best_qat_path, map_location="cpu")
+            model.cpu()
+            model.load_state_dict(qat_state["model_state_dict"])
+            model.set_qat(True, freeze_scales=bool(qat_state.get("qat_enabled", True)))
+        else:
+            model.cpu()
+            if best_fp32_path.exists():
+                fp32_state = _load_ckpt_file(best_fp32_path, map_location="cpu")
+                model.load_state_dict(fp32_state["model_state_dict"])
+            model.set_qat(True, freeze_scales=False)
+            model.set_qat(True, freeze_scales=True)
+
+        header_path = export_c_header(model, export_dir / "sk_afe_res_nn_weights.h")
+        print(f"[done] exported C weights -> {header_path}", flush=True)
     else:
-        model.cpu()
-        model.set_qat(True, freeze_scales=True)
+        print("[done] skipped C header export (--skip-c-export)", flush=True)
 
-    header_path = export_c_header(model, export_dir / "sk_afe_res_nn_weights.h")
     hist_path = out_root / "training_history.json"
     hist_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
-    print(f"[done] exported C weights -> {header_path}", flush=True)
     return {
         "hw_summary": hw.summary(),
         "storage_mode": storage_mode,
@@ -948,7 +999,7 @@ def run_training(
         "best_qat_val": best_qat_val,
         "best_fp32_path": str(best_fp32_path),
         "best_qat_path": str(best_qat_path),
-        "header_path": str(header_path),
+        "header_path": str(header_path) if header_path is not None else None,
         "history": history,
     }
 
@@ -973,6 +1024,7 @@ def main() -> int:
     )
     ap.add_argument("--local-cache-dir", type=Path, default=None, help="Optional local SSD shard cache directory")
     ap.add_argument("--no-cuda-graph", action="store_true", help="Disable Phase 2 QAT CUDAGraph capture")
+    ap.add_argument("--skip-c-export", action="store_true", help="Skip exporting sk_afe_res_nn_weights.h")
     ap.add_argument("--no-resume", action="store_true")
     args = ap.parse_args()
 
@@ -986,6 +1038,7 @@ def main() -> int:
         num_workers=args.workers,
         cache_mode=args.cache_mode,
         use_cuda_graph=not args.no_cuda_graph,
+        export_c=not args.skip_c_export,
     )
     run_training(
         train_dir=args.train_dir,

@@ -195,6 +195,7 @@ def _scale_to_rms(x: np.ndarray, target_rms: float) -> np.ndarray:
 def _compute_target_spec_and_vad(
     target_pcm: np.ndarray,
     dsp_cfg: AudioDSPConfig,
+    level_scale: float = 1.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Pass clean 40ms early-reflection DS target through exact 80 Hz HPF + 512/256 batched STFT."""
     hop = dsp_cfg.hop_size
@@ -218,14 +219,24 @@ def _compute_target_spec_and_vad(
     specs[:, -1] = 0.0
     mags = np.abs(specs).astype(np.float32)
 
-    frames_hp = hp_all.reshape(n_chunks, hop)
-    frame_energy = np.mean(frames_hp * frames_hp, axis=1)
+    # Align VAD energy with the exact 512-sample windowed STFT frame and normalize out global level scaling
+    if n_chunks > 0:
+        hp_pad = np.zeros(n_chunks * hop + (nfft - hop), dtype=np.float64)
+        hp_pad[nfft - hop : nfft - hop + n_chunks * hop] = hp_all
+        s0 = hp_pad.strides[0]
+        win_frames = np.lib.stride_tricks.as_strided(hp_pad, shape=(n_chunks, nfft), strides=(hop * s0, s0))
+        win_sq = win * win
+        frame_energy = (win_frames * win_frames) @ win_sq / float(np.sum(win_sq))
+    else:
+        frame_energy = np.zeros(0, dtype=np.float64)
 
-    p95 = float(np.percentile(frame_energy, 95)) if n_chunks > 0 else 0.0
+    inv_scale_sq = 1.0 / max(float(level_scale) * float(level_scale), 1.0e-12)
+    norm_energy = frame_energy * inv_scale_sq
+    p95 = float(np.percentile(norm_energy, 95)) if n_chunks > 0 else 0.0
     abs_floor = 10.0 ** (-45.0 / 10.0)
     rel_floor = p95 * (10.0 ** (-35.0 / 10.0))
     thresh = max(abs_floor, rel_floor)
-    vad = (frame_energy > thresh).astype(np.uint8)
+    vad = (norm_energy > thresh).astype(np.uint8)
     return mags, vad
 
 
@@ -277,17 +288,14 @@ def synthesize_clip_from_waveforms(
     # Normalize dry sources to consistent RMS before mixing
     near_rms = 0.08
     near_2ch = np.zeros((n_samples, 2), dtype=np.float64)
-    target_ds = np.zeros(n_samples, dtype=np.float64)
+    near_early_scaled = np.zeros((n_samples, 2), dtype=np.float64)
     if scenario != SCENARIO_FAR_ONLY:
         near_full = _convolve_2ch(near_sig, near_rir, n_samples)
         near_early_2ch = _convolve_2ch(near_sig, near_rir_early, n_samples)
         cur_rms = float(np.sqrt(np.mean(near_full * near_full)) + 1.0e-12)
         gain = near_rms / cur_rms
         near_2ch = near_full * gain
-        if single_mic:
-            target_ds = near_early_2ch[:, 0] * gain
-        else:
-            target_ds = 0.5 * (near_early_2ch[:, 0] + near_early_2ch[:, 1]) * gain
+        near_early_scaled = near_early_2ch * gain
 
     # Far-end reference & nonlinear delayed echo
     far_ref = np.zeros(n_samples, dtype=np.float64)
@@ -325,9 +333,16 @@ def synthesize_clip_from_waveforms(
     self_noise_rms = float(10.0 ** (rng.uniform(-68.0, -44.0) / 20.0))
     mic_2ch = near_2ch + echo_2ch + noise_2ch + rng.normal(0.0, self_noise_rms, size=(n_samples, 2))
 
-    # Realistic slight EVB mic gain mismatch (+/- 1.2 dB on mic1)
+    # Realistic slight EVB mic gain mismatch (+/- 1.2 dB on mic1), mirrored into 2-mic DS target
     mm_db = float(rng.uniform(-scfg.mic_mismatch_max_db, scfg.mic_mismatch_max_db))
-    mic_2ch[:, 1] *= 10.0 ** (mm_db / 20.0)
+    mm_gain = 10.0 ** (mm_db / 20.0)
+    mic_2ch[:, 1] *= mm_gain
+    if scenario == SCENARIO_FAR_ONLY:
+        target_ds = np.zeros(n_samples, dtype=np.float64)
+    elif single_mic:
+        target_ds = near_early_scaled[:, 0]
+    else:
+        target_ds = 0.5 * (near_early_scaled[:, 0] + mm_gain * near_early_scaled[:, 1])
 
     # Global level randomization & peak anti-clipping
     target_lvl = float(10.0 ** (rng.uniform(-24.0, -6.0) / 20.0))
@@ -336,7 +351,7 @@ def synthesize_clip_from_waveforms(
     mic_2ch *= scale
     target_ds *= scale
 
-    s_early_mag, vad_label = _compute_target_spec_and_vad(target_ds, dcfg)
+    s_early_mag, vad_label = _compute_target_spec_and_vad(target_ds, dcfg, level_scale=scale)
     if scenario == SCENARIO_FAR_ONLY:
         s_early_mag.fill(0.0)
         vad_label.fill(0)

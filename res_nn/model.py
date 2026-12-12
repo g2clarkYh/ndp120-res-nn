@@ -39,6 +39,7 @@ LUT_STEP_Q11 = 1 << LUT_STEP_SHIFT    # 512 Q11 units per LUT interval
 
 _COMPILED_QAT_GATE_FN: Optional[Callable[..., torch.Tensor]] = None
 _COMPILED_QAT_GATE_FAILED: bool = False
+_DISABLE_SINGLE_STEP_COMPILE: bool = False
 
 
 def _gru_scan_fp32(
@@ -70,8 +71,9 @@ def _lut_q15_from_q11(x_q11_f: torch.Tensor, lut_q15: torch.Tensor, is_sigmoid: 
     u = x_q11 + LUT_X_MAX_Q11
     idx = torch.clamp(u >> LUT_STEP_SHIFT, 0, LUT_INTERVALS - 1)
     frac = u - (idx << LUT_STEP_SHIFT)
-    y0 = lut_q15[idx].to(torch.int64)
-    y1 = lut_q15[idx + 1].to(torch.int64)
+    idx_flat = idx.reshape(-1)
+    y0 = lut_q15.gather(0, idx_flat).view_as(idx).to(torch.int64)
+    y1 = lut_q15.gather(0, idx_flat + 1).view_as(idx).to(torch.int64)
     y_q15 = (y0 + (((y1 - y0) * frac + LUT_HALF_STEP) >> LUT_STEP_SHIFT)).to(x_q11_f.dtype)
     return smooth_q15 + (y_q15 - smooth_q15).detach()
 
@@ -135,6 +137,7 @@ def _run_qat_gate_step(
         return _gru_qat_gate_eval(gx_t, gh_int, h_int, luts)
     if (
         h_int.is_cuda
+        and not _DISABLE_SINGLE_STEP_COMPILE
         and not _COMPILED_QAT_GATE_FAILED
         and hasattr(torch, "compile")
         and not torch.cuda.is_current_stream_capturing()
@@ -165,11 +168,8 @@ def _project_hh_qat(
         shift_d = shift_div.to(torch.float64)
         half_d = 0.5 * shift_d
         dot_exact = F.linear(h_int.detach().double(), w_hh_int.detach().double(), None)
-        gh_exact = torch.clamp(
-            torch.floor((dot_exact + half_d) / shift_d) + b_hh_int.detach().double(),
-            INT16_MIN,
-            INT16_MAX,
-        ).to(h_int.dtype)
+        dot_exact.add_(half_d).div_(shift_d).floor_().add_(b_hh_int.detach().double()).clamp_(INT16_MIN, INT16_MAX)
+        gh_exact = dot_exact.to(h_int.dtype)
     return gh_smooth + (gh_exact - gh_smooth).detach()
 
 
@@ -199,8 +199,8 @@ def _smooth_p_bar_fp32(
     att: float,
     rel: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    att_t = torch.tensor(att, device=p_sp.device, dtype=p_sp.dtype)
-    rel_t = torch.tensor(rel, device=p_sp.device, dtype=p_sp.dtype)
+    att_t = p_sp.new_full((), att)
+    rel_t = p_sp.new_full((), rel)
     p_bar = p_bar0
     outs: List[torch.Tensor] = []
     for t in range(p_sp.shape[1]):
@@ -219,10 +219,10 @@ def _smooth_p_bar_qat(
     att_q15: int,
     rel_q15: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    att_t = torch.tensor(att, device=p_sp.device, dtype=p_sp.dtype)
-    rel_t = torch.tensor(rel, device=p_sp.device, dtype=p_sp.dtype)
-    att_q = torch.tensor(att_q15, device=p_sp.device, dtype=torch.int64)
-    rel_q = torch.tensor(rel_q15, device=p_sp.device, dtype=torch.int64)
+    att_t = p_sp.new_full((), att)
+    rel_t = p_sp.new_full((), rel)
+    att_q = p_sp.new_full((), att_q15, dtype=torch.int64)
+    rel_q = p_sp.new_full((), rel_q15, dtype=torch.int64)
     p_bar = p_bar0
     outs: List[torch.Tensor] = []
     for t in range(p_sp.shape[1]):
@@ -406,8 +406,8 @@ class ResNNDualPathGru(nn.Module):
             idx1 = torch.clamp(idx0 + 1, max=self.mcfg.num_erb_bands - 1)
             w0 = self.interp_w0_q15.to(torch.int64)
             w1 = torch.where(self.interp_active, Q15_ONE - w0, torch.zeros_like(w0))
-            g0 = g_q15[..., idx0]
-            g1 = g_q15[..., idx1]
+            g0 = g_q15.index_select(-1, idx0)
+            g1 = g_q15.index_select(-1, idx1)
             out_q15 = (g0 * w0 + g1 * w1 + 16384) >> 15
             out_q15 = torch.where(self.interp_active, out_q15, torch.zeros_like(out_q15))
             out_f = out_q15.to(m_erb.dtype) / float(Q15_UNIT)

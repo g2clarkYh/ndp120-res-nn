@@ -39,6 +39,7 @@ class CorpusSpec:
     urls: Tuple[str, ...]
     presets: Tuple[str, ...]
     optional: bool = False
+    pack_subdirs: Tuple[str, ...] = ()
 
 
 CORPORA: Tuple[CorpusSpec, ...] = (
@@ -74,6 +75,7 @@ CORPORA: Tuple[CorpusSpec, ...] = (
             "https://www.openslr.org/resources/18/data_thchs30.tgz",
         ),
         presets=("standard", "large"),
+        pack_subdirs=("data_thchs30/data",),
     ),
     CorpusSpec(
         name="aishell1",
@@ -85,6 +87,7 @@ CORPORA: Tuple[CorpusSpec, ...] = (
             "https://www.openslr.org/resources/33/data_aishell.tgz",
         ),
         presets=("large",),
+        pack_subdirs=("data_aishell/wav",),
     ),
     CorpusSpec(
         name="musan",
@@ -96,6 +99,7 @@ CORPORA: Tuple[CorpusSpec, ...] = (
             "https://openslr.magicdatatech.com/resources/17/musan.tar.gz",
         ),
         presets=("standard", "large"),
+        pack_subdirs=("musan/noise", "musan/speech", "musan/music"),
     ),
     CorpusSpec(
         name="slr28_rirs_noises",
@@ -107,6 +111,7 @@ CORPORA: Tuple[CorpusSpec, ...] = (
             "https://openslr.magicdatatech.com/resources/28/rirs_noises.zip",
         ),
         presets=("smoke", "standard", "large"),
+        pack_subdirs=("RIRS_NOISES/pointsource_noises",),
     ),
     CorpusSpec(
         name="aec_challenge_synthetic_farend",
@@ -199,10 +204,29 @@ def _extract_archive(archive: Path, out_dir: Path) -> Path:
     return out_dir
 
 
-def _collect_audio_files(root: Path, exts: Tuple[str, ...] = (".wav", ".flac")) -> List[str]:
+def _collect_audio_files(
+    root: Path,
+    exts: Tuple[str, ...] = (".wav", ".flac"),
+    sub_dirs: Sequence[str] = (),
+) -> List[str]:
     if not root.exists():
         return []
-    found = [str(p) for p in root.rglob("*") if p.is_file() and p.suffix.lower() in exts]
+    roots = [root / sd for sd in sub_dirs if (root / sd).is_dir()]
+    scan_roots = roots if roots else [root]
+    found: List[str] = []
+    seen_real: set[Path] = set()
+    for base in scan_roots:
+        for p in sorted(base.rglob("*")):
+            if not p.is_file() or p.suffix.lower() not in exts:
+                continue
+            try:
+                rp = p.resolve()
+            except OSError:
+                rp = p
+            if rp in seen_real:
+                continue
+            seen_real.add(rp)
+            found.append(str(p))
     found.sort()
     return found
 
@@ -225,6 +249,7 @@ def pack_directory_to_flac_zip(
     pack_zip_path: Path,
     sample_rate: int = 16000,
     workers: int = 0,
+    sub_dirs: Sequence[str] = (),
 ) -> Path:
     """Resample audio files in ``src_dir`` to 16 kHz mono 16-bit FLAC inside a single ``.pack.zip``."""
     pack_zip_path = Path(pack_zip_path)
@@ -233,7 +258,7 @@ def pack_directory_to_flac_zip(
         return pack_zip_path
 
     pack_zip_path.parent.mkdir(parents=True, exist_ok=True)
-    files = _collect_audio_files(src_dir)
+    files = _collect_audio_files(src_dir, sub_dirs=sub_dirs)
     tasks = [(f_str, Path(f_str).relative_to(src_dir).as_posix(), int(sample_rate)) for f_str in files]
     n_workers = recommend_preprocess_workers() if workers <= 0 else max(1, int(workers))
     tmp_zip = pack_zip_path.with_suffix(pack_zip_path.suffix + ".tmp")
@@ -266,7 +291,19 @@ def pack_directory_to_flac_zip(
     return pack_zip_path
 
 
-def _collect_from_pack_zip(pack_zip_path: Path, filter_substr: Optional[str] = None) -> List[str]:
+def _matches_subdir(member_name: str, sub_dir: Optional[str]) -> bool:
+    if not sub_dir:
+        return True
+    norm_name = member_name.replace("\\", "/").lstrip("/").lower()
+    norm_sub = sub_dir.replace("\\", "/").strip("/").lower() + "/"
+    return norm_name.startswith(norm_sub) or (f"/{norm_sub}" in norm_name)
+
+
+def _collect_from_pack_zip(
+    pack_zip_path: Path,
+    filter_substr: Optional[str] = None,
+    sub_dir: Optional[str] = None,
+) -> List[str]:
     if not pack_zip_path.exists():
         return []
     out: List[str] = []
@@ -274,6 +311,8 @@ def _collect_from_pack_zip(pack_zip_path: Path, filter_substr: Optional[str] = N
         for name in sorted(zf.namelist()):
             nl = name.lower()
             if not nl.endswith((".flac", ".wav")):
+                continue
+            if not _matches_subdir(name, sub_dir):
                 continue
             if filter_substr is not None and filter_substr not in nl:
                 continue
@@ -284,6 +323,9 @@ def _collect_from_pack_zip(pack_zip_path: Path, filter_substr: Optional[str] = N
 def _speaker_key(path_str: str) -> str:
     inner = path_str.split("::", 1)[1] if "::" in path_str else path_str
     p = Path(inner)
+    # THCHS-30 stores all speakers flat in data_thchs30/data/<spk>_<utt>.wav
+    if p.parent.name.lower() == "data" and "thchs30" in path_str.lower() and "_" in p.stem:
+        return "thchs30_" + p.stem.split("_", 1)[0]
     return p.parent.name + "_" + hashlib.md5(str(p.parent).encode("utf-8")).hexdigest()[:6]
 
 
@@ -295,7 +337,7 @@ def build_manifests(raw_root: Path, val_ratio: float = 0.05, seed: int = 2026121
     def _gather(corpus_name: str, sub_dir: Optional[str] = None, substr: Optional[str] = None) -> List[str]:
         pz = packs_dir / f"{corpus_name}.pack.zip"
         if pz.exists():
-            return _collect_from_pack_zip(pz, filter_substr=substr)
+            return _collect_from_pack_zip(pz, filter_substr=substr, sub_dir=sub_dir)
         base = raw_root / corpus_name
         if sub_dir is not None and (base / sub_dir).is_dir():
             base = base / sub_dir
@@ -313,11 +355,14 @@ def build_manifests(raw_root: Path, val_ratio: float = 0.05, seed: int = 2026121
     noise_all = (
         _gather("musan", "musan/noise", substr="noise")
         + _gather("musan", "musan/speech", substr="speech")
-        + _gather("slr28_rirs_noises", "RIRS_NOISES/pointsource_noises", substr="noise")
+        + _gather("slr28_rirs_noises", "RIRS_NOISES/pointsource_noises")
     )
     music_all = _gather("musan", "musan/music", substr="music")
-    farend_extra = _gather("aec_challenge_synthetic_farend", substr="farend") + _gather(
-        "aec_challenge_synthetic_farend", substr="lpb"
+    farend_extra = sorted(
+        set(
+            _gather("aec_challenge_synthetic_farend", substr="farend")
+            + _gather("aec_challenge_synthetic_farend", substr="lpb")
+        )
     )
 
     def _split_by_group(paths: List[str]) -> Tuple[List[str], List[str]]:
@@ -408,7 +453,7 @@ def download_corpora(
             _download_with_resume(spec.urls, arch_path)
             _extract_archive(arch_path, extract_dir)
             if pack_corpora:
-                pack_directory_to_flac_zip(extract_dir, pack_zip, sample_rate=16000)
+                pack_directory_to_flac_zip(extract_dir, pack_zip, sample_rate=16000, sub_dirs=spec.pack_subdirs)
                 shutil.rmtree(extract_dir, ignore_errors=True)
             if not keep_archives and arch_path.exists():
                 arch_path.unlink()

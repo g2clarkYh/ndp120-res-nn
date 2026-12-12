@@ -223,6 +223,32 @@ class TestFrontendAndBands(unittest.TestCase):
         )
         self.assertGreater(corr_spec, 0.99999)
 
+    def test_dc_zeroed_in_lf_features_and_tdc_raw_stft_tracks_while_locked(self) -> None:
+        from res_nn.dsp_frontend import CausalReferenceAligner, FEAT_Q8_MIN
+
+        # 1. Even with HPF disabled and strong DC offset, bins 0 & 1 are zeroed before lf_q8 extraction
+        cfg_nohpf = AudioDSPConfig(highpass_hz=0.0)
+        fe = DspFrontEnd(cfg_nohpf, tdc_mode="fixed", num_mics=1)
+        n = 4096
+        t = np.arange(n, dtype=np.float64) / 16000.0
+        mic = (0.5 + 0.1 * np.sin(2.0 * math.pi * 600.0 * t))[:, None]
+        far = np.zeros(n, dtype=np.float64)
+        out = fe.process_clip(far, mic, compensate_latency=True, bypass_aec=True)
+        # Bins 0 and 1 have 0 power -> log2 floor (-18*256) minus cmn_mu -> strictly negative & <= bin at 600 Hz
+        self.assertTrue(np.all(out.lf_q8[2:, 0, 0] < out.lf_q8[2:, 19, 0]))
+        self.assertTrue(np.all(out.lf_q8[2:, 1, 0] < out.lf_q8[2:, 19, 0]))
+        self.assertTrue(np.all(out.lf_q8[:, 0, 0] >= FEAT_Q8_MIN))
+
+        # 2. CausalReferenceAligner keeps _raw_far_stft synchronized even while TDC is locked
+        al = CausalReferenceAligner(tdc_mode="online")
+        assert al.tdc is not None
+        al.tdc.locked = True
+        al.est_delay_samples = 200
+        hop = np.linspace(-0.2, 0.2, 256, dtype=np.float64)
+        _, x_raw, _, _ = al.ingest_far_and_analyze(hop)
+        self.assertGreater(float(np.sum(np.abs(x_raw))), 0.0)
+        np.testing.assert_allclose(al._raw_far_stft._in_buf[256:, 0], hop)
+
     def test_no_parent_bf_imports_in_package(self) -> None:
         pkg_dir = PKG_ROOT / "res_nn"
         for py in pkg_dir.glob("*.py"):

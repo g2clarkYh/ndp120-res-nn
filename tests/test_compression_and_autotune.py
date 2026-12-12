@@ -377,6 +377,29 @@ class TestCompressionAndAutotune(unittest.TestCase):
             self.assertEqual(res2["history"][-1]["phase"], "qat")
             self.assertEqual(res2["history"][-1]["epoch"], 3)
 
+            # Deferred workflow: Run 1 = FP32-only (skip C export), Run 2 = QAT-only (--fp32-epochs 0)
+            out_deferred = root / "out_deferred"
+            res_fp32 = run_training(
+                tr_dir, va_dir, out_deferred,
+                train_cfg=TrainConfig(fp32_epochs=1, qat_epochs=0, batch_size=4, num_workers=0, export_c=False),
+                resume=False,
+            )
+            self.assertIsNone(res_fp32["header_path"])
+            self.assertTrue((out_deferred / "checkpoints" / "best_fp32.pt").is_file())
+            self.assertFalse((out_deferred / "checkpoints" / "best_int8_qat.pt").exists())
+            self.assertFalse((out_deferred / "exports" / "sk_afe_res_nn_weights.h").exists())
+
+            res_qat = run_training(
+                tr_dir, va_dir, out_deferred,
+                train_cfg=TrainConfig(fp32_epochs=0, qat_epochs=2, batch_size=4, num_workers=0, export_c=False),
+                resume=True,
+            )
+            self.assertIsNone(res_qat["header_path"])
+            self.assertTrue((out_deferred / "checkpoints" / "best_int8_qat.pt").is_file())
+            self.assertEqual(len(res_qat["history"]), 3)
+            self.assertEqual([h["phase"] for h in res_qat["history"]], ["fp32", "qat", "qat"])
+            self.assertEqual([h["epoch"] for h in res_qat["history"]], [1, 1, 2])
+
     def test_low_ram_selects_nvme_mmap_and_matches_in_memory(self) -> None:
         # Simulate <50 GB Colab T4/L4 instances with varying local NVMe free space
         t4_nvme = HardwareProfile(
@@ -588,6 +611,87 @@ class TestCompressionAndAutotune(unittest.TestCase):
             for batch in ring:
                 seen.extend(int(v) for v in batch["erb_q8"][:, 0, 0, 0].tolist())
             self.assertEqual(sorted(seen), list(range(21)))
+
+    def test_build_manifests_filters_rirs_and_splits_thchs30_speakers(self) -> None:
+        import zipfile
+        from res_nn.datasets_download import build_manifests
+
+        with tempfile.TemporaryDirectory() as td:
+            raw_root = Path(td)
+            packs = raw_root / "packs"
+            packs.mkdir()
+
+            # Simulate existing slr28_rirs_noises.pack.zip containing both simulated RIRs and pointsource noises
+            with zipfile.ZipFile(packs / "slr28_rirs_noises.pack.zip", "w") as zf:
+                zf.writestr("RIRS_NOISES/simulated_rirs/smallroom/Room001/rir_001.flac", b"fake")
+                zf.writestr("RIRS_NOISES/real_rirs_isotropic_noises/rir_real_001.flac", b"fake")
+                zf.writestr("RIRS_NOISES/pointsource_noises/noise-free-sound-0001.flac", b"fake")
+                zf.writestr("RIRS_NOISES/pointsource_noises/noise-free-sound-0002.flac", b"fake")
+
+            # Simulate thchs30.pack.zip containing data/ + duplicate train/ entries across multiple speakers
+            with zipfile.ZipFile(packs / "thchs30.pack.zip", "w") as zf:
+                for spk in ("A11", "A12", "B2", "B4", "C31", "D8", "D11", "D21", "A2", "A4"):
+                    for utt in range(2):
+                        zf.writestr(f"data_thchs30/data/{spk}_{utt}.flac", b"fake")
+                zf.writestr("data_thchs30/train/A11_0.flac", b"fake")
+
+            tr_p, va_p = build_manifests(raw_root, val_ratio=0.2, seed=42)
+            tr = json.loads(tr_p.read_text(encoding="utf-8"))
+            va = json.loads(va_p.read_text(encoding="utf-8"))
+
+            all_noise = sorted(set(tr["noise"] + va["noise"]))
+            self.assertEqual(len(all_noise), 2)
+            self.assertTrue(all("pointsource_noises/" in p for p in all_noise))
+            self.assertFalse(any("simulated_rirs" in p for p in all_noise))
+            self.assertFalse(any("real_rirs" in p for p in all_noise))
+
+            self.assertGreater(len(tr["speech_zh"]), 0)
+            self.assertGreater(len(va["speech_zh"]), 0)
+            self.assertEqual(len(tr["speech_zh"]) + len(va["speech_zh"]), 20)
+            self.assertFalse(any("/train/" in p for p in tr["speech_zh"] + va["speech_zh"]))
+            tr_spks = {Path(p.split("::", 1)[1]).stem.split("_")[0] for p in tr["speech_zh"]}
+            va_spks = {Path(p.split("::", 1)[1]).stem.split("_")[0] for p in va["speech_zh"]}
+            self.assertTrue(tr_spks.isdisjoint(va_spks))
+
+    def test_shard_truncation_index_replace_and_middle_overflow(self) -> None:
+        rng = np.random.default_rng(909)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tr_dir = root / "train"
+            tr_dir.mkdir()
+
+            def _write_shd(path: Path, n_clips: int) -> None:
+                erb = rng.integers(-512, 512, size=(n_clips, 12, 32, 4), dtype=np.int16)
+                lf = rng.integers(-512, 512, size=(n_clips, 12, 48, 3), dtype=np.int16)
+                e_mag = rng.uniform(0.01, 0.3, size=(n_clips, 12, 257)).astype(np.float32)
+                vad = np.ones((n_clips, 12), dtype=np.uint8)
+                s_mag = (e_mag * 0.8).astype(np.float32)
+                scen = np.zeros((n_clips,), dtype=np.uint8)
+                save_compressed_shard(path, erb, lf, e_mag, s_mag, vad, scen, level=1)
+
+            # 1. Truncated shard file must fail is_valid_shard_file
+            trunc = root / "trunc.shd.zst"
+            _write_shd(trunc, n_clips=2)
+            raw_bytes = trunc.read_bytes()
+            trunc.write_bytes(raw_bytes[:-16])
+            self.assertFalse(is_valid_shard_file(trunc))
+
+            # 2. Unindexed middle shard larger than first shard must load cleanly without broadcast crash
+            _write_shd(tr_dir / "shard_00000.shd.zst", n_clips=2)
+            _write_shd(tr_dir / "shard_00001.shd.zst", n_clips=6)
+            _write_shd(tr_dir / "shard_00002.shd.zst", n_clips=3)
+            ds = InMemoryShardDataset(tr_dir, decode_threads=2)
+            self.assertEqual(len(ds), 11)
+
+            # 3. Same-dir sync short-circuits cleanly
+            self.assertEqual(sync_shards_to_local_ssd(tr_dir, tr_dir), tr_dir)
+
+            # 4. Re-packing fewer shards into shards.tar replaces stale shard_index.json entries
+            (tr_dir / "shard_00002.shd.zst").unlink()
+            pack_shards_to_tar(tr_dir, delete_loose=True)
+            info = estimate_shard_dataset_sizes(tr_dir)
+            self.assertEqual(info["num_shards"], 2)
+            self.assertEqual(info["num_clips"], 8)
 
 
 if __name__ == "__main__":

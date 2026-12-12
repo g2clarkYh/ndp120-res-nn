@@ -54,12 +54,17 @@ def evaluate_wav_recording(
     fe = DspFrontEnd(dsp_cfg=dcfg, tdc_mode=tdc_mode, num_mics=num_mics)
     clip = fe.process_clip(far, mic_2ch, compensate_latency=True, bypass_aec=bypass_aec)
 
-    model = ResNNDualPathGru(model_cfg=mcfg, dsp_cfg=dcfg)
+    state: Optional[Dict[str, Any]] = None
     if ckpt_path is not None:
         try:
             state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         except TypeError:
             state = torch.load(ckpt_path, map_location="cpu")
+        if isinstance(state.get("model_cfg"), dict):
+            mcfg = ModelConfig(**state["model_cfg"])
+
+    model = ResNNDualPathGru(model_cfg=mcfg, dsp_cfg=dcfg)
+    if state is not None:
         model.load_state_dict(state["model_state_dict"])
     model.eval()
 
@@ -72,8 +77,13 @@ def evaluate_wav_recording(
     g_fp32 = out_fp32.g_final[0].numpy()
     pcm_fp32 = synthesize_from_spectra(clip.e_sp, g_fp32, dsp_cfg=dcfg, n_samples=n_samples)
 
-    # Pure-integer HiFi3 INT8/INT16 inference
-    model.set_qat(True, freeze_scales=True)
+    # Pure-integer HiFi3 INT8/INT16 inference (calibrate w_q when loading a non-QAT FP32 checkpoint)
+    is_qat_ckpt = bool(state.get("qat_enabled", False)) if state is not None else False
+    if is_qat_ckpt:
+        model.set_qat(True, freeze_scales=True)
+    else:
+        model.set_qat(True, freeze_scales=False)
+        model.set_qat(True, freeze_scales=True)
     exported = extract_exported_weights(model)
     emu = PureIntResNNEmulator(exported)
     g_q15, p_sp_q15 = emu.process_sequence(clip.erb_q8, clip.lf_q8)

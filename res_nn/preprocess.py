@@ -64,7 +64,7 @@ TAR_INFLIGHT_FACTOR = 2          # caps in-memory compressed blobs during shards
 TAR_COPY_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MB sequential copy buffer for Drive -> NVMe tar staging
 TAR_HDR_PEEK_BYTES = 4096        # sufficient to parse RSNNSHD1 JSON header (~300 B)
 MMAP_FLUSH_EVERY_SHARDS = 16     # flush & evict Linux page cache every ~400 MB so cgroup RAM stays < 2 GB
-MMAP_READ_MIN_FREE_RAM_BYTES = 8 * (1024 ** 3)  # evict mmap page cache if available RAM < 8 GiB on Linux
+MMAP_READ_MIN_FREE_RAM_BYTES = 11 * (1024 ** 3)  # keep >=11 GiB free System RAM while caching ~33 GiB mmap in RAM
 COLD_EXACT_SCAN_LIMIT = 16       # local directories with <=16 shards scan all headers directly (<5 ms)
 PROGRESS_BAR_MIN_ITEMS = 8       # show tqdm when reading/staging enough shards locally
 # Compact RAM layout in InMemoryShardDataset:
@@ -140,11 +140,17 @@ def load_valid_shard_index(
     return out
 
 
-def save_shard_index(shard_dir: Path | str, meta_map: Dict[str, Dict[str, int]]) -> None:
+def save_shard_index(
+    shard_dir: Path | str,
+    meta_map: Dict[str, Dict[str, int]],
+    *,
+    replace: bool = False,
+) -> None:
     """Atomically write/merge ``shard_index.json`` (non-fatal if target directory is read-only)."""
     root = Path(shard_dir)
-    merged = _read_raw_shard_index(root)
-    merged.update(meta_map)
+    merged = dict(meta_map) if replace else _read_raw_shard_index(root)
+    if not replace:
+        merged.update(meta_map)
     payload = {"version": SHARD_INDEX_VERSION, "shards": dict(sorted(merged.items()))}
     idx_path = root / SHARD_INDEX_FILENAME
     tmp_path = root / f"{SHARD_INDEX_FILENAME}.{os.getpid()}.tmp"
@@ -512,7 +518,7 @@ def pack_shards_to_tar(shard_dir: Path | str, delete_loose: bool = False) -> Dic
         if tmp_tar.exists():
             tmp_tar.unlink()
 
-    save_shard_index(root, meta_map)
+    save_shard_index(root, meta_map, replace=True)
     tar_bytes = int(tar_path.stat().st_size)
     if tar_bytes < total_src_bytes:
         raise RuntimeError(f"TAR verification failed: {tar_bytes} < {total_src_bytes}")
@@ -556,6 +562,11 @@ def sync_shards_to_local_ssd(
     src = Path(drive_shard_dir)
     dst = Path(local_cache_dir)
     dst.mkdir(parents=True, exist_ok=True)
+    try:
+        if src.resolve() == dst.resolve():
+            return dst
+    except OSError:
+        pass
 
     src_tar = get_shards_tar_path(src)
     if src_tar is not None and max_shards is None:
@@ -700,11 +711,6 @@ class ShardDataset(Dataset):
                 self._index.append((s_idx, c_idx))
             self.shard_groups.append(list(range(start, start + n_clips)))
         self._lru: OrderedDict[int, Dict[str, np.ndarray]] = OrderedDict()
-
-    def evict_os_page_cache(self) -> None:
-        """Advise Linux kernel to drop clean mmap page cache when free container RAM gets tight."""
-        for name, _, _ in _MMAP_FIELDS:
-            _evict_path_cache(self.mmap_dir / f"{name}.bin")
 
     def __len__(self) -> int:
         return len(self._index)
@@ -928,12 +934,28 @@ def _populate_from_loose(
     if exact_hdrs is None:
         save_shard_index(shard_dir, meta_map)
 
-    # Compact left in-place only if an unindexed middle shard had fewer clips than expected
+    # Re-pack cleanly if any unindexed middle shard overflowed its estimated slot; otherwise compact left in-place
+    has_overflow = any(ov is not None for *_, ov in results)
+    total_actual = sum(n_c for _, _, _, _, n_c, _, _ in results)
+    if has_overflow or total_actual > alloc_clips:
+        new_bufs: Dict[str, np.ndarray] = {
+            k: np.empty((total_actual,) + arr.shape[1:], dtype=arr.dtype)
+            for k, arr in dst_bufs.items()
+        }
+        write_pos = 0
+        for _, s0, _, _, n_c, _, overflow_d in results:
+            if overflow_d is not None:
+                _write_decoded_slice(new_bufs, write_pos, overflow_d)
+            else:
+                for k in new_bufs:
+                    new_bufs[k][write_pos : write_pos + n_c] = dst_bufs[k][s0 : s0 + n_c]
+            write_pos += n_c
+        dst_bufs.update(new_bufs)
+        return write_pos
+
     write_pos = 0
-    for idx, s0, _, _, n_c, _, overflow_d in results:
-        if overflow_d is not None:
-            _write_decoded_slice(dst_bufs, write_pos, overflow_d)
-        elif write_pos != s0:
+    for _, s0, _, _, n_c, _, _ in results:
+        if write_pos != s0:
             for k in dst_bufs:
                 dst_bufs[k][write_pos : write_pos + n_c] = dst_bufs[k][s0 : s0 + n_c]
         write_pos += n_c
@@ -986,11 +1008,6 @@ class InMemoryShardDataset(Dataset):
         self.s_c = self.s_c.to(device)
         self.vad = self.vad.to(device)
         return self
-
-    def evict_os_page_cache(self) -> None:
-        """Advise Linux kernel to drop clean mmap page cache when free container RAM gets tight."""
-        for name, _, _ in _MMAP_FIELDS:
-            _evict_path_cache(self.mmap_dir / f"{name}.bin")
 
     def __len__(self) -> int:
         return int(self.erb_q8.shape[0])
@@ -1291,10 +1308,20 @@ class MmapShardDataset(Dataset):
         self.vad = torch.from_numpy(self._mmaps["vad"])
         self.scenario = torch.from_numpy(self._mmaps["scenario"])
 
-    def evict_os_page_cache(self) -> None:
-        """Advise Linux kernel to drop clean mmap page cache when free container RAM gets tight."""
-        for name, _, _ in _MMAP_FIELDS:
+    def evict_os_page_cache(self, min_free_bytes: int = 0) -> None:
+        """Evict clean mmap page cache unconditionally (min_free_bytes<=0) or tier-by-tier until free RAM >= floor."""
+        if min_free_bytes <= 0:
+            for name, _, _ in _MMAP_FIELDS:
+                _evict_path_cache(self.mmap_dir / f"{name}.bin")
+            return
+        avail = _linux_avail_ram_bytes()
+        if avail is None or avail >= min_free_bytes:
+            return
+        for name in ("s_c", "e_c", "lf_q8", "erb_q8", "vad", "scenario"):
             _evict_path_cache(self.mmap_dir / f"{name}.bin")
+            avail = _linux_avail_ram_bytes()
+            if avail is None or avail >= min_free_bytes:
+                break
 
     def __len__(self) -> int:
         return int(self.erb_q8.shape[0])
@@ -1351,11 +1378,6 @@ class ChunkedMmapBatchLoader:
         self.chunk_clips = max(1, int(chunk_clips))
         self._epoch = 0
 
-    def evict_os_page_cache(self) -> None:
-        """Advise Linux kernel to drop clean mmap page cache when free container RAM gets tight."""
-        for name, _, _ in _MMAP_FIELDS:
-            _evict_path_cache(self.mmap_dir / f"{name}.bin")
-
     def __len__(self) -> int:
         return (len(self.ds) + self.batch_size - 1) // self.batch_size
 
@@ -1382,8 +1404,7 @@ class ChunkedMmapBatchLoader:
             for k in _BATCH_TENSOR_KEYS:
                 buf[k][pos : pos + ln].copy_(src[k][c0:c1])
             pos += ln
-        # Always drop clean mmap OS page cache after populating bounded RAM window so Colab cgroup RAM stays <5 GB
-        self.ds.evict_os_page_cache()
+        self.ds.evict_os_page_cache(min_free_bytes=MMAP_READ_MIN_FREE_RAM_BYTES)
         return buf
 
     def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
@@ -1453,11 +1474,6 @@ class ShardRingBatchLoader:
         self.decode_threads = max(1, min(max_w, max(1, int(stats["num_shards"]))))
         self.window_shards = max(1, int(window_shards))
         self._epoch = 0
-
-    def evict_os_page_cache(self) -> None:
-        """Advise Linux kernel to drop clean mmap page cache when free container RAM gets tight."""
-        for name, _, _ in _MMAP_FIELDS:
-            _evict_path_cache(self.mmap_dir / f"{name}.bin")
 
     def __len__(self) -> int:
         return (self.total_clips + self.batch_size - 1) // self.batch_size
@@ -1567,11 +1583,6 @@ class ShardWindowBatchSampler(Sampler):
         self.shuffle = bool(shuffle)
         self.seed = int(seed)
         self._epoch = 0
-
-    def evict_os_page_cache(self) -> None:
-        """Advise Linux kernel to drop clean mmap page cache when free container RAM gets tight."""
-        for name, _, _ in _MMAP_FIELDS:
-            _evict_path_cache(self.mmap_dir / f"{name}.bin")
 
     def __len__(self) -> int:
         return (len(self.dataset) + self.batch_size - 1) // self.batch_size

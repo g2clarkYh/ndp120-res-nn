@@ -625,7 +625,8 @@ class CausalReferenceAligner:
             far_aligned = self._read_fifo_block(target_delay)
 
         X_far_al = self._far_stft.analyze(far_aligned)[:, 0]
-        if self.tdc is not None and not self.tdc.locked:
+        if self.tdc is not None:
+            # Keep raw far STFT continuously updated so TDC unlock/divergence never sees stale history
             X_far_raw = self._raw_far_stft.analyze(f_arr)[:, 0]
         else:
             X_far_raw = X_far_al
@@ -1200,15 +1201,22 @@ class DspFrontEnd:
             Y_sp = Y_hat[:, 0] if Y_hat is not None else None
             eta01_bin = None
 
-        # Match EVB <35 Hz PDM drift & Nyquist clearing on output spectrum
+        # Match EVB <35 Hz PDM drift & Nyquist clearing on both output spectrum and NN features
         E_sp_out = E_sp.copy()
         E_sp_out[0] = 0.0
         E_sp_out[1] = 0.0
         E_sp_out[self.cfg.num_freqs - 1] = 0.0
+        if Y_sp is not None:
+            Y_sp_out: Optional[np.ndarray] = Y_sp.copy()
+            Y_sp_out[0] = 0.0
+            Y_sp_out[1] = 0.0
+            Y_sp_out[self.cfg.num_freqs - 1] = 0.0
+        else:
+            Y_sp_out = None
 
         erb_q8, lf_q8 = self.feature_extractor.extract_frame(
-            E_sp=E_sp,
-            Y_hat=Y_sp,
+            E_sp=E_sp_out,
+            Y_hat=Y_sp_out,
             X_far=X_far,
             eta_spatial=eta01_bin,
         )
@@ -1320,17 +1328,24 @@ class DspFrontEnd:
             Y_sp_seq = Y_hat_all[:n_chunks, :, 0] if Y_hat_all is not None else None
             eta01_seq = None
 
-        erb_q8, lf_q8 = self.feature_extractor.extract_sequence(
-            E_sp_seq=E_sp_all[:n_chunks],
-            Y_hat_seq=Y_sp_seq,
-            X_far_seq=X_far_all[:n_chunks],
-            eta_spatial_seq=eta01_seq,
-        )
-
         E_sp_out = E_sp_all.copy()
         E_sp_out[:, 0] = 0.0
         E_sp_out[:, 1] = 0.0
         E_sp_out[:, n_freqs - 1] = 0.0
+        if Y_sp_seq is not None:
+            Y_sp_out_seq: Optional[np.ndarray] = Y_sp_seq.copy()
+            Y_sp_out_seq[:, 0] = 0.0
+            Y_sp_out_seq[:, 1] = 0.0
+            Y_sp_out_seq[:, n_freqs - 1] = 0.0
+        else:
+            Y_sp_out_seq = None
+
+        erb_q8, lf_q8 = self.feature_extractor.extract_sequence(
+            E_sp_seq=E_sp_out[:n_chunks],
+            Y_hat_seq=Y_sp_out_seq,
+            X_far_seq=X_far_all[:n_chunks],
+            eta_spatial_seq=eta01_seq,
+        )
 
         if synthesize_pcm:
             time_wins = np.fft.irfft(E_sp_out.astype(np.complex128), n=nfft, axis=1) * self.mic_stft.window[None, :]

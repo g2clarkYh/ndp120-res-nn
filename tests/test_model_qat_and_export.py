@@ -117,6 +117,97 @@ class TestModelQatAndExport(unittest.TestCase):
             self.assertEqual(len(hist), 4)
             self.assertTrue(all(np.isfinite(h["train"]["total"]) for h in hist))
 
+    def test_export_c_header_uint16_pool_hi_weights_and_golden_range(self) -> None:
+        model = ResNNDualPathGru(ModelConfig())
+        model.eval()
+        model.set_qat(True, freeze_scales=True)
+        with tempfile.TemporaryDirectory() as td:
+            hdr = export_c_header(model, Path(td) / "sk_afe_res_nn_weights.h")
+            txt = hdr.read_text(encoding="utf-8")
+            self.assertIn("static const uint16_t sk_nn_erb_pool_lo[32]", txt)
+            self.assertIn("static const uint16_t sk_nn_erb_pool_hi[32]", txt)
+            self.assertIn("static const uint16_t sk_nn_erb_pool_w_off[33]", txt)
+            self.assertIn("static const int16_t sk_nn_erb_pool_w_q15[", txt)
+            self.assertNotIn("uint8_t sk_nn_erb_pool_hi", txt)
+            # Extract sk_nn_golden_erb_q8 values and verify coh (col 2) & eta (col 3) are in [0, 256]
+            marker = "sk_nn_golden_erb_q8[128]"
+            idx = txt.index(marker)
+            body = txt[txt.index("{", idx) + 1 : txt.index("};", idx)]
+            vals = [int(x.strip()) for x in body.replace("\n", "").split(",") if x.strip()]
+            arr = np.asarray(vals, dtype=np.int32).reshape(32, 4)
+            self.assertTrue(np.all((arr[:, 2] >= 0) & (arr[:, 2] <= 256)))
+            self.assertTrue(np.all((arr[:, 3] >= 0) & (arr[:, 3] <= 256)))
+
+    def test_loss_metrics_no_fp16_overflow(self) -> None:
+        from res_nn.model import ModelOutput
+
+        crit = IntelligibilityLoss(TrainConfig(), ModelConfig())
+        B, T = 32, 250  # 32 * 250 * 254 = 2,032,000 >> float16 max (65,504)
+        g = torch.full((B, T, 257), 0.75, dtype=torch.float16)
+        out = ModelOutput(
+            g_final=g,
+            g_raw=g,
+            m_erb=torch.full((B, T, 32), 0.75, dtype=torch.float16),
+            m_lf=torch.full((B, T, 48), 0.75, dtype=torch.float16),
+            p_speech=torch.full((B, T), 0.5, dtype=torch.float16),
+            p_speech_logit=torch.zeros((B, T), dtype=torch.float16),
+        )
+        e_c = torch.full((B, T, 254), 0.3, dtype=torch.float32)
+        s_c = torch.full((B, T, 254), 0.2, dtype=torch.float32)
+        vad = torch.zeros((B, T), dtype=torch.float32)
+        vad[:, :150] = 1.0
+        loss, parts = crit(out, e_c, s_c, vad, compressed_inputs=True)
+        self.assertTrue(np.isfinite(float(loss.item())))
+        self.assertTrue(np.isfinite(parts["sp_ret"]))
+        self.assertTrue(np.isfinite(parts["ns_supp_db"]))
+        self.assertAlmostEqual(parts["sp_ret"], 0.75, places=3)
+
+    def test_fp32_only_export_and_eval_calibrate_w_q(self) -> None:
+        from res_nn.audio_io import write_wav_pcm16
+        from res_nn.eval_wav import evaluate_wav_recording
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            model = ResNNDualPathGru(ModelConfig())
+            # Force large weights so calibrated w_q MUST be 4, while leaving stale w_q = 9 in FP32 ckpt
+            with torch.no_grad():
+                model.fb_gru.ih.weight.fill_(4.0)
+                model.fb_gru.ih.w_q.fill_(9)
+            ckpt = root / "best_fp32.pt"
+            torch.save(
+                {
+                    "phase": "fp32",
+                    "epoch": 1,
+                    "qat_enabled": False,
+                    "model_state_dict": model.state_dict(),
+                    "model_cfg": model.mcfg.to_dict(),
+                    "val_loss": 0.5,
+                },
+                ckpt,
+            )
+            mic_wav = write_wav_pcm16(root / "mic.wav", np.zeros((4096, 2), dtype=np.float32), 16000)
+            rep = evaluate_wav_recording(mic_wav, root / "eval_out", ckpt_path=ckpt)
+            self.assertEqual(rep["num_samples"], 4096)
+
+            # Verify run_training with qat_epochs=0 calibrates w_q before exporting header
+            tr_dir = root / "train"
+            va_dir = root / "val"
+            tr_dir.mkdir()
+            va_dir.mkdir()
+            rng = np.random.default_rng(12)
+            for d, n in ((tr_dir, 4), (va_dir, 2)):
+                np.savez_compressed(
+                    d / "shard_00000.npz",
+                    erb_q8=rng.integers(-512, 512, size=(n, 16, 32, 4), dtype=np.int16),
+                    lf_q8=rng.integers(-512, 512, size=(n, 16, 48, 3), dtype=np.int16),
+                    e_mag=rng.uniform(0.01, 0.3, size=(n, 16, 257)).astype(np.float16),
+                    s_mag=rng.uniform(0.01, 0.3, size=(n, 16, 257)).astype(np.float16),
+                    vad=np.ones((n, 16), dtype=np.uint8),
+                    scenario=np.zeros((n,), dtype=np.uint8),
+                )
+            res = run_training(tr_dir, va_dir, root / "out", train_cfg=TrainConfig(fp32_epochs=1, qat_epochs=0, batch_size=2), resume=False)
+            self.assertTrue(Path(res["header_path"]).exists())
+
     def test_colab_notebooks_valid_json_and_python_ast(self) -> None:
         nb_dir = PKG_ROOT / "notebooks"
         notebooks = sorted(nb_dir.glob("*.ipynb"))

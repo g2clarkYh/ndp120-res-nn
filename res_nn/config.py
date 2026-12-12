@@ -140,6 +140,7 @@ class TrainConfig:
     num_workers: int = -1     # -1 = auto-select based on CPU cores & storage mode
     cache_mode: str = "auto"  # "auto" | "vram_preload" | "ram_preload" | "nvme_mmap" | "local_ssd" | "stream"
     use_cuda_graph: bool = True  # Capture static-shape Phase 2 QAT training step in CUDAGraph on CUDA
+    export_c: bool = True     # Set False (--skip-c-export) to skip C header generation during Python iteration
     seed: int = 20261211
 
     # Intelligibility-first hybrid loss weights

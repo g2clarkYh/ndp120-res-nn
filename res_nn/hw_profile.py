@@ -315,8 +315,9 @@ def probe_batch_and_vram(
     min_bs: int = 16,
     max_bs: int = DEFAULT_MAX_AUTO_BATCH_SIZE,
     vram_target_frac: float = 0.78,
+    probe_qat: bool = True,
 ) -> Tuple[int, int]:
-    """Validate BOTH Phase 1 (FP32+AMP cuDNN) & Phase 2 (QAT) and probe ``(best_bs, peak_vram_bytes)``."""
+    """Validate active training phase(s) and probe ``(best_bs, peak_vram_bytes)``."""
     dataset_cap = max(min_bs, min(max_bs, max(1, num_train_clips // 4)))
     if num_train_clips < min_bs:
         return max(1, num_train_clips), 0
@@ -328,6 +329,11 @@ def probe_batch_and_vram(
     device = torch.device("cuda")
     was_training = model.training
     was_qat = getattr(model, "qat_enabled", False)
+    prev_frozen = {
+        name: bool(getattr(mod, "scale_frozen", False))
+        for name, mod in model.named_modules()
+        if hasattr(mod, "scale_frozen")
+    }
     model.train(True)
 
     try:
@@ -335,6 +341,11 @@ def probe_batch_and_vram(
     except Exception:
         free_vram = hw.vram_total_bytes
     budget = int(free_vram * vram_target_frac)
+
+    from . import model as _model_mod
+
+    prev_disable_compile = _model_mod._DISABLE_SINGLE_STEP_COMPILE
+    _model_mod._DISABLE_SINGLE_STEP_COMPILE = True
 
     best_bs = min_bs
     best_peak = 0
@@ -345,13 +356,14 @@ def probe_batch_and_vram(
         fp32_peak = _run_probe_step(model, criterion, (min_bs, seq_len), device, hw.amp_dtype)
         best_peak = fp32_peak
 
-        # 2. Probe peak memory under Phase 2 (strict FP32 QAT) up to dataset_cap
-        if hasattr(model, "set_qat"):
+        # 2. Probe peak memory under Phase 2 (strict FP32 QAT) if QAT is enabled, else under Phase 1 (FP32+AMP)
+        if probe_qat and hasattr(model, "set_qat"):
             model.set_qat(True, freeze_scales=True)
+        probe_amp = "none" if probe_qat else hw.amp_dtype
         cand = min_bs
         while cand <= dataset_cap:
             try:
-                peak = _run_probe_step(model, criterion, (cand, seq_len), device, "none")
+                peak = _run_probe_step(model, criterion, (cand, seq_len), device, probe_amp)
                 if peak <= budget:
                     best_bs = cand
                     best_peak = max(best_peak, peak)
@@ -365,8 +377,12 @@ def probe_batch_and_vram(
                     break
                 raise
     finally:
+        _model_mod._DISABLE_SINGLE_STEP_COMPILE = prev_disable_compile
         if hasattr(model, "set_qat"):
             model.set_qat(was_qat, freeze_scales=True)
+        for name, mod in model.named_modules():
+            if name in prev_frozen:
+                mod.scale_frozen = prev_frozen[name]
         model.train(was_training)
         model.zero_grad(set_to_none=True)
         torch.cuda.empty_cache()
