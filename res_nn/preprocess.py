@@ -62,6 +62,7 @@ DRIVE_FUSE_MAX_THREADS = 2       # gentle concurrency on loose Drive FUSE files 
 LOCAL_DECODE_MAX_THREADS = 8
 TAR_INFLIGHT_FACTOR = 2          # caps in-memory compressed blobs during shards.tar streaming (<= ~256 MB)
 TAR_COPY_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MB sequential copy buffer for Drive -> NVMe tar staging
+TAR_COPY_EVICT_BYTES = 256 * 1024 * 1024  # evict Linux page cache every 256 MB so large tar staging stays < 1 GB RAM
 TAR_HDR_PEEK_BYTES = 4096        # sufficient to parse RSNNSHD1 JSON header (~300 B)
 MMAP_FLUSH_EVERY_SHARDS = 16     # flush & evict Linux page cache every ~400 MB so cgroup RAM stays < 2 GB
 MMAP_READ_MIN_FREE_RAM_BYTES = 6 * (1024 ** 3)   # keep >=6 GiB free System RAM while caching hot mmap pages in RAM
@@ -532,19 +533,37 @@ def pack_shards_to_tar(shard_dir: Path | str, delete_loose: bool = False) -> Dic
     return {"packed": len(entries), "tar_bytes": tar_bytes, "deleted_loose": deleted}
 
 
+def _flush_and_evict_copy_fds(fin_fd: int, fout: Any) -> None:
+    fout.flush()
+    if hasattr(os, "fdatasync"):
+        try:
+            os.fdatasync(fout.fileno())
+        except OSError:
+            pass
+    _evict_fd_cache(fout.fileno())
+    _evict_fd_cache(fin_fd)
+
+
 def _copy_file_with_progress(src: Path, dst: Path, desc: str) -> None:
     total = int(src.stat().st_size)
     tmp = dst.parent / f"{dst.name}.{os.getpid()}.tmp"
     pbar = tqdm(total=total, unit="B", unit_scale=True, desc=desc) if (tqdm is not None and total > TAR_COPY_CHUNK_BYTES) else None
+    since_evict = 0
     try:
         with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            fin_fd = fin.fileno()
             while True:
                 buf = fin.read(TAR_COPY_CHUNK_BYTES)
                 if not buf:
                     break
                 fout.write(buf)
+                since_evict += len(buf)
+                if since_evict >= TAR_COPY_EVICT_BYTES:
+                    _flush_and_evict_copy_fds(fin_fd, fout)
+                    since_evict = 0
                 if pbar is not None:
                     pbar.update(len(buf))
+            _flush_and_evict_copy_fds(fin_fd, fout)
         os.replace(tmp, dst)
     finally:
         if pbar is not None:

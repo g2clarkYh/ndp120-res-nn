@@ -92,7 +92,18 @@
 
 ---
 
-### 五、验证记录
+### 五、Cell 4 误选空本地缓存目录导致 `train~0` 报错修复
+
+- **现象**：在 [notebooks/02_colab_gpu_train_eval.ipynb](./notebooks/02_colab_gpu_train_eval.ipynb) Cell 4 启动训练时，打印 `[data] train~0 val~5440 clips` 并报 `FileNotFoundError: No shard_*.shd.zst, shard_*.npz, or shards.tar found in /content/local_shards/train`。
+- **根因**：Cell 4 原先仅以 `(Path(LOCAL_SHARDS) / 'train').is_dir()` 判断是否使用本地目录。当本地缓存目录为空（如上一次镜像 `shards.tar` 中断只残留目录或 `.tmp` 文件）时，会误将空缓存目录当作 `--train-dir` 源目录，绕过 Drive 上真实的 `shards/train`。
+- **更新**：
+  - [notebooks/02_colab_gpu_train_eval.ipynb](./notebooks/02_colab_gpu_train_eval.ipynb)：移除与 `01_colab_cpu_preprocess.ipynb` 脱节的 `shards_packed`/`parts_manifest.json`/`.unpacked_manifest.json` 冗余逻辑；Cell 3 直接巡检 `{DRIVE_ROOT}/shards/{train,val}` 并复用 `res_nn.preprocess` 预热缓存，Cell 4 始终将 `{DRIVE_ROOT}/shards/{train,val}` 与 `--local-cache-dir /content/local_shards` 传给 `res_nn.train`。
+  - [res_nn/preprocess.py](./res_nn/preprocess.py)：在 `_copy_file_with_progress` 中增加每 `256 MB` 一次 `fdatasync` + `posix_fadvise(POSIX_FADV_DONTNEED)` 驱逐 Linux Page Cache，避免拷贝大体积 `shards.tar` 导致容器 System RAM 膨胀。
+  - [res_nn/train.py](./res_nn/train.py)：在进入 VRAM 探测前增加 `train_stats["num_clips"] <= 0` / `val_stats["num_clips"] <= 0` 的快速报错校验。
+
+---
+
+### 六、验证记录
 
 - 使用 `/Users/czx/Hybrid_aec/.venv/bin/python` 运行 `tests/test_frontend_and_bands.py`、`tests/test_model_qat_and_export.py`、`tests/test_compression_and_autotune.py`：**29/29 单元测试通过**。
 - `fast_gru_scan_qat` 前向误差 `0.0`，反向梯度余弦相似度 `> 0.999`；CPU 上 `sb_gru` 单算子前+反向实测提速 **2.0×**（`179.9 ms -> 90.1 ms`）；Triton CUDA 内核在 Colab L4 运行时首次自检后启用。

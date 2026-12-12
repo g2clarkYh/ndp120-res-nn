@@ -684,6 +684,14 @@ def run_training(
 
     train_stats = estimate_shard_dataset_sizes(train_dir, max_shards=max_train_shards)
     val_stats = estimate_shard_dataset_sizes(val_dir, max_shards=max_val_shards)
+    if train_stats["num_clips"] <= 0:
+        raise FileNotFoundError(
+            f"No valid training shards found in {train_dir} (check --train-dir; avoid pointing at an empty cache folder)"
+        )
+    if val_stats["num_clips"] <= 0:
+        raise FileNotFoundError(
+            f"No valid validation shards found in {val_dir} (check --val-dir; avoid pointing at an empty cache folder)"
+        )
     total_comp_bytes = train_stats["compressed_bytes"] + val_stats["compressed_bytes"]
     total_ram_bytes = train_stats["ram_bytes"] + val_stats["ram_bytes"]
 
